@@ -60,6 +60,18 @@ class GitRepository(
          * 清空全部缓存把内存还给系统（下次访问自然重建）。
          */
         const val IDLE_RECLAIM_MS = 5L * 60 * 1000
+
+        /**
+         * 仓库维度的写锁表：多个挂载点可能绑定同一个 GitHub 仓库，各自会创建
+         * 独立的 GitRepository 实例；若只锁实例内并发，两个挂载点同时写同一仓库
+         * 仍会产生 sha 乐观锁冲突。按 owner/repo@branch 共享同一把锁从根上避免。
+         */
+        private val repoWriteLocks = ConcurrentHashMap<String, java.util.concurrent.locks.ReentrantLock>()
+
+        private fun writeLockFor(owner: String, repo: String, branch: String) =
+            repoWriteLocks.computeIfAbsent("$owner/$repo@$branch") {
+                java.util.concurrent.locks.ReentrantLock()
+            }
     }
 
     private class CacheEntry(val nodes: List<VfsNode>, val at: Long)
@@ -82,7 +94,7 @@ class GitRepository(
      * 并发的多个大文件写入会瞬间打爆默认堆。这里把写操作全部串行化，
      * 一次只允许一个写请求进入 GitHub 提交阶段，从根上消除并发叠加。
      */
-    private val writeLock = java.util.concurrent.locks.ReentrantLock()
+    private val writeLock = writeLockFor(owner, repo, branch)
 
     /** 每次对外操作前调用：超过空闲阈值则清空缓存，把内存还给系统 */
     private fun reclaimIfIdle() {
@@ -215,9 +227,17 @@ class GitRepository(
             return null
         }
         siblings.firstOrNull { it.name == name }?.let { return it }
-        // 父目录列表是 Contents API 的权威结果：列表里没有即为不存在。
-        // 不再额外调 getFileMeta 兜底——所有写操作都会失效父目录缓存，30s TTL 内列表必然最新；
-        // 删掉这步可显著降低配额消耗（文件管理器会对每个文件高频 stat）。
+        // 目录列表可能还是旧缓存（外部客户端/另一台设备刚改过仓库）。GitHub 配额充足，
+        // 这里强制刷新一次父目录再判定——宁可多一次 API 调用，也不要把已存在的文件误报 404，
+        // 也不能把刚被外部删除的文件继续当作存在。
+        if (useCache) {
+            val fresh = try {
+                list(parent, useCache = false)
+            } catch (e: IOException) {
+                return null
+            }
+            fresh.firstOrNull { it.name == name }?.let { return it }
+        }
         return null
     }
 
@@ -274,9 +294,27 @@ class GitRepository(
         return try {
             ensureParentDirs(norm)
             val gitPath = toGitPath(norm)
-            val existing = client.getFileMeta(owner, repo, gitPath, branch)
-            val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
-            val meta = client.putFile(owner, repo, gitPath, data, existing?.sha, msg, branch)
+            // GitHub Contents API 用 sha 做乐观锁：本服务内写已串行化，但仓库可能被
+            // 外部（网页端/另一台设备）改动，或上一次请求其实已成功但响应丢失。
+            // 遇到 409/422 时重新读取最新 sha 再写，避免把偶发冲突直接抛给客户端。
+            var attempt = 0
+            var meta: FileMeta
+            while (true) {
+                val existing = client.getFileMeta(owner, repo, gitPath, branch)
+                val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
+                try {
+                    meta = client.putFile(owner, repo, gitPath, data, existing?.sha, msg, branch)
+                    break
+                } catch (e: GitHubApiException) {
+                    if ((e.code == 409 || e.code == 422) && attempt < 2) {
+                        attempt++
+                        LogBus.warn("写入 ${nameOf(norm)} 遇 sha 冲突（${e.code}），重新读取最新 sha 重试（第 $attempt 次）")
+                        sleepQuietly(300L * attempt)
+                        continue
+                    }
+                    throw e
+                }
+            }
             invalidate(parentOf(norm))
             invalidate(norm)
             VfsNode(nameOf(norm), norm, false, data.size.toLong(), meta.sha)
@@ -295,7 +333,13 @@ class GitRepository(
      * @param input 上传数据流；调用方需配置 soTimeout，read 空闲超时（SocketTimeoutException）
      *              视为数据已发完（与 readLimited 的 DATA_IDLE_TIMEOUT 语义一致）。
      */
-    fun writeStream(path: String, input: java.io.InputStream, commitMessage: String? = null): VfsNode {
+    fun writeStream(
+        path: String,
+        input: java.io.InputStream,
+        commitMessage: String? = null,
+        /** 已知总字节数（WebDAV 的 Content-Length）→ 走精确 Content-Length；null 走 chunked */
+        expectedSize: Long? = null,
+    ): VfsNode {
         reclaimIfIdle()
         val norm = normalize(path)
         if (norm == "/") throw IOException("不能写入根目录")
@@ -306,7 +350,10 @@ class GitRepository(
             val gitPath = toGitPath(norm)
             val existing = client.getFileMeta(owner, repo, gitPath, branch)
             val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
-            val meta = client.putFileStream(owner, repo, gitPath, input, existing?.sha, msg, branch)
+            val meta = client.putFileStream(
+                owner, repo, gitPath, input, existing?.sha, msg, branch,
+                expectedSize = expectedSize,
+            )
             invalidate(parentOf(norm))
             invalidate(norm)
             VfsNode(nameOf(norm), norm, false, meta.size, meta.sha)
@@ -397,14 +444,33 @@ class GitRepository(
      */
     private fun deleteFileWithRetry(norm: String, node: VfsNode) {
         val gitPath = toGitPath(norm)
+        var sha = node.sha
+        var attempt = 0
+        while (true) {
+            try {
+                client.deleteFile(owner, repo, gitPath, sha, "删除 ${node.name}", branch)
+                return
+            } catch (e: GitHubApiException) {
+                // Contents API 删除遇 sha 过期返回 422（部分场景返回 409）
+                if ((e.code == 422 || e.code == 409) && attempt < 2) {
+                    attempt++
+                    LogBus.warn("删除 ${node.name} 遇 sha 冲突（${e.code}），重新读取最新 sha 重试（第 $attempt 次）")
+                    val latest = client.getFileMeta(owner, repo, gitPath, branch)
+                        ?: return // 文件已不存在（可能已被并发删除），视为删除成功
+                    sha = latest.sha
+                    sleepQuietly(300L * attempt)
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    private fun sleepQuietly(ms: Long) {
         try {
-            client.deleteFile(owner, repo, gitPath, node.sha, "删除 ${node.name}", branch)
-        } catch (e: GitHubApiException) {
-            if (e.code != 422) throw e
-            LogBus.warn("删除 ${node.name} 遇 sha 冲突（422），重新读取最新 sha 重试…")
-            val latest = client.getFileMeta(owner, repo, gitPath, branch)
-                ?: return // 文件已不存在（可能已被并发删除），视为删除成功
-            client.deleteFile(owner, repo, gitPath, latest.sha, "删除 ${node.name}", branch)
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 

@@ -1,6 +1,8 @@
 package com.kleinops.gitmount.service
 
 import android.util.Base64
+import com.kleinops.gitmount.data.FileTooLargeException
+import com.kleinops.gitmount.data.GitHubApiException
 import com.kleinops.gitmount.data.GitRepository
 import com.kleinops.gitmount.data.VfsNode
 import com.kleinops.gitmount.service.LogBus
@@ -38,27 +40,34 @@ class WebDavHandler(
         // 认证通过：刷新该挂载点活跃时间（防止"登录后挂着不动"被空闲回收误伤）
         MountPointManager.touch(mountPointId)
 
-        when (exchange.method) {
-            "OPTIONS" -> handleOptions(exchange)
-            "PROPFIND" -> handlePropfind(exchange)
-            "GET", "HEAD" -> handleGet(exchange)
-            "PUT" -> handlePut(exchange)
-            "DELETE" -> handleDelete(exchange)
-            "MKCOL" -> handleMkcol(exchange)
-            "MOVE" -> handleMove(exchange)
-            "COPY" -> handleCopy(exchange)
-            "LOCK" -> handleLock(exchange)
-            "UNLOCK" -> handleUnlock(exchange)
-            else -> exchange.respond(405)
-        }
+        // 请求全程占用挂载点（开始→结束）：大文件上传/长时间操作期间不会被
+        // 8 分钟空闲回收误杀，也避免回收后新建 repo 实例与进行中的写入并发冲突。
+        MountPointManager.beginOp(mountPointId)
+        try {
+            when (exchange.method) {
+                "OPTIONS" -> handleOptions(exchange)
+                "PROPFIND" -> handlePropfind(exchange)
+                "GET", "HEAD" -> handleGet(exchange)
+                "PUT" -> handlePut(exchange)
+                "DELETE" -> handleDelete(exchange)
+                "MKCOL" -> handleMkcol(exchange)
+                "MOVE" -> handleMove(exchange)
+                "COPY" -> handleCopy(exchange)
+                "LOCK" -> handleLock(exchange)
+                "UNLOCK" -> handleUnlock(exchange)
+                else -> exchange.respond(405)
+            }
 
-        // 低频摘要日志：只记录写操作与异常响应，读操作（OPTIONS/PROPFIND/GET/HEAD/LOCK/UNLOCK）
-        // 完全静默——文件管理器的 PROPFIND 会高频轮询目录，全记会把日志刷爆。
-        val status = exchange.status
-        if (status >= 400) {
-            LogBus.warn("WebDAV ${exchange.method} ${exchange.path} → $status")
-        } else if (exchange.method in setOf("PUT", "DELETE", "MKCOL", "MOVE", "COPY")) {
-            LogBus.info("WebDAV ${exchange.method} ${exchange.path} → $status")
+            // 低频摘要日志：只记录写操作与异常响应，读操作（OPTIONS/PROPFIND/GET/HEAD/LOCK/UNLOCK）
+            // 完全静默——文件管理器的 PROPFIND 会高频轮询目录，全记会把日志刷爆。
+            val status = exchange.status
+            if (status >= 400) {
+                LogBus.warn("WebDAV ${exchange.method} ${exchange.path} → $status")
+            } else if (exchange.method in setOf("PUT", "DELETE", "MKCOL", "MOVE", "COPY")) {
+                LogBus.info("WebDAV ${exchange.method} ${exchange.path} → $status")
+            }
+        } finally {
+            MountPointManager.endOp(mountPointId)
         }
     }
 
@@ -225,11 +234,7 @@ class WebDavHandler(
 
     private fun handlePut(exchange: HttpExchange) {
         val path = repo.normalize(exchange.path)
-        // 分块传输的请求体未被解析，继续写会得到空文件（静默数据损坏），必须明确拒绝。
-        if (exchange.chunked) {
-            exchange.respond(411)
-            return
-        }
+        // 说明：chunked 请求体已由 HttpServer 的 ChunkedInputStream 解码，不再拒绝 411。
         val parentExists = repo.stat(repo.parentOf(path))?.isDirectory == true
         if (!parentExists) {
             exchange.respond(409)
@@ -245,7 +250,10 @@ class WebDavHandler(
             // 小请求体（≤1MB）已读入 exchange.body。统一经 writeStream 边读边 base64 推 GitHub，
             // 无论传多大，本地内存占用恒定（≈8KB 缓冲），低内存设备也不会 OOM。
             val input = exchange.bodyStream ?: java.io.ByteArrayInputStream(exchange.body)
-            val node = repo.writeStream(path, input)
+            // chunked 请求没有 Content-Length（未知长度，走 chunked 上传）；
+            // 已知长度时传 expectedSize，让 OkHttp 发精确 Content-Length，兼容性更好。
+            val expected = if (exchange.chunked) null else contentLength.takeIf { it > 0 }
+            val node = repo.writeStream(path, input, expectedSize = expected)
             exchange.requestBytes = node.size
             exchange.respond(
                 201,
@@ -254,11 +262,21 @@ class WebDavHandler(
                     "Location" to exchange.path,
                 ),
             )
+        } catch (e: FileTooLargeException) {
+            LogBus.warn("WebDAV 上传超限：${exchange.path} → ${e.message}")
+            exchange.respond(413, body = (e.message ?: "文件过大").toByteArray())
         } catch (e: OutOfMemoryError) {
             LogBus.error("写入内存不足：${e.message}")
             exchange.respond(500, body = "内存不足，请关闭其他应用后重试".toByteArray())
+        } catch (e: GitHubApiException) {
+            LogBus.error("WebDAV 写入失败（GitHub ${e.code}）：${exchange.path} → ${e.message}")
+            // GitHub 5xx / 限流 → 503（客户端可重试）；其余冲突/参数错误 → 409
+            val status = if (e.code >= 500 || e.code == 403 || e.code == 429) 503 else 409
+            exchange.respond(status, body = e.message?.toByteArray() ?: ByteArray(0))
         } catch (e: Exception) {
-            exchange.respond(409, body = e.message?.toByteArray() ?: ByteArray(0))
+            // 网络抖动/超时等瞬态错误返回 503 而不是 409，让同步工具/文件管理器知道可以重试
+            LogBus.error("WebDAV 写入失败：${exchange.path} → ${e.message}")
+            exchange.respond(503, body = e.message?.toByteArray() ?: ByteArray(0))
         }
     }
 

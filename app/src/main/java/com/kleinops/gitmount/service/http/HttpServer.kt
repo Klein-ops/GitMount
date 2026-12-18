@@ -82,7 +82,7 @@ class HttpServer(
                     var keepAlive = true
                     while (keepAlive && running.get() && !socket.isClosed) {
                         val exchange = try {
-                            parseRequest(input)
+                            parseRequest(input, output)
                         } catch (e: RequestTooLargeException) {
                             // 超大上传：回 413 再断开，让客户端立刻知道被拒绝
                             try {
@@ -134,7 +134,7 @@ class HttpServer(
     }
 
     /** 解析请求头；请求行/头部解析失败抛 IOException */
-    private fun parseRequest(input: InputStream): HttpExchange? {
+    private fun parseRequest(input: InputStream, output: OutputStream): HttpExchange? {
         val requestLine = readLine(input) ?: return null
         if (requestLine.isBlank()) return null
         val parts = requestLine.split(" ")
@@ -157,6 +157,13 @@ class HttpServer(
         if (cl > maxBodyBytes) {
             throw RequestTooLargeException(maxBodyBytes)
         }
+        // 客户端（尤其 WebDAV / Windows 资源管理器）大文件上传前会带 Expect: 100-continue
+        // 并等待服务器回 100 才发送请求体；不回就会干等超时导致上传失败。
+        // 必须在读取任何请求体之前回 100；413 检查已在上方先行处理。
+        if (headers["expect"]?.contains("100-continue", ignoreCase = true) == true) {
+            output.write("HTTP/1.1 100 Continue\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1))
+            output.flush()
+        }
         val decodedPath = try {
             // 注意：不能用 URLDecoder.decode——它会把路径里的 '+' 变成空格，
             // 导致名为 "a+b.txt" 的文件无法访问。这里只还原 %XX 转义。
@@ -166,6 +173,17 @@ class HttpServer(
         }
         val keepAlive = headers["connection"]?.equals("keep-alive", true) != false
         val chunked = headers["transfer-encoding"]?.contains("chunked", true) == true
+
+        // Transfer-Encoding: chunked（没有 Content-Length）：用分块解码流作为请求体。
+        // 很多 WebDAV 客户端上传时不发 Content-Length 而用 chunked，旧实现直接回 411
+        // 导致上传失败；现在交给 handler 流式消费。
+        if (chunked) {
+            return HttpExchange(
+                method, decodedPath, headers, ByteArray(0), keepAlive, chunked,
+                contentLength = 0L,
+                bodyStream = HttpBodyStream(ChunkedInputStream(input)),
+            )
+        }
 
         // 小请求体（≤1MB，如 MKCOL/PROPFIND/MOVE 的少量 XML）直接读入缓存，
         // 方便大多数 handler 无脑用 exchange.body；大上传（PUT）由 handler 走
@@ -350,5 +368,74 @@ private class HttpBodyStream(stream: InputStream) : java.io.FilterInputStream(st
         super.read(b, off, len)
     } catch (e: java.net.SocketTimeoutException) {
         throw IOException("请求体读取超时：${e.message}")
+    }
+}
+
+/**
+ * HTTP/1.1 Transfer-Encoding: chunked 请求体解码流。
+ *
+ * 格式：每个分块是 "<十六进制长度>[;扩展]\r\n<数据>\r\n"，最后以 "0\r\n" + trailer + "\r\n" 结束。
+ * 这里只做最小实现：逐块读出数据，块尾 CRLF 与 trailer 正常消费。
+ */
+private class ChunkedInputStream(private val input: InputStream) : InputStream() {
+    private var remaining = 0L
+    private var eof = false
+    private var started = false
+
+    private fun readAsciiLine(): String {
+        val sb = StringBuilder()
+        while (true) {
+            val c = input.read()
+            if (c < 0) throw IOException("chunked 请求体提前结束")
+            if (c == '\n'.code) break
+            if (c != '\r'.code) sb.append(c.toChar())
+            if (sb.length > 8192) throw IOException("chunked 分块头过长")
+        }
+        return sb.toString()
+    }
+
+    /** 确保当前有可读分块；返回 false 表示已到结尾 */
+    private fun ensureChunk(): Boolean {
+        if (eof) return false
+        if (!started || remaining == 0L) {
+            if (started) {
+                // 上一块数据结尾的 CRLF
+                val crlf = readAsciiLine()
+                if (crlf.isNotEmpty()) throw IOException("chunked 分块结束符非法")
+            }
+            started = true
+            val line = readAsciiLine()
+            val size = line.substringBefore(';').trim().toLongOrNull(16)
+                ?: throw IOException("chunked 分块长度非法：$line")
+            if (size == 0L) {
+                // 跳过 trailer，直到空行
+                while (true) {
+                    val trailer = readAsciiLine()
+                    if (trailer.isEmpty()) break
+                }
+                eof = true
+                return false
+            }
+            remaining = size
+        }
+        return true
+    }
+
+    override fun read(): Int {
+        if (!ensureChunk()) return -1
+        val b = input.read()
+        if (b < 0) throw IOException("chunked 分块数据提前结束")
+        remaining--
+        return b
+    }
+
+    override fun read(b: ByteArray, off: Int, len: Int): Int {
+        if (len == 0) return 0
+        if (!ensureChunk()) return -1
+        val want = minOf(len.toLong(), remaining).toInt()
+        val n = input.read(b, off, want)
+        if (n < 0) throw IOException("chunked 分块数据提前结束")
+        remaining -= n
+        return n
     }
 }

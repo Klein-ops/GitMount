@@ -1,5 +1,6 @@
 package com.kleinops.gitmount.service
 
+import com.kleinops.gitmount.data.GitHubApiException
 import com.kleinops.gitmount.data.GitRepository
 import com.kleinops.gitmount.data.VfsNode
 import com.kleinops.gitmount.service.LogBus
@@ -42,10 +43,6 @@ class FtpServer(
     /** 绑定地址；null = 监听所有网卡（局域网），127.0.0.1 = 仅本机 */
     private val bindAddress: String? = null,
 ) {
-    /** 挂载点仓库（懒获取，缓存在会话级，避免每命令走 provider 的同步锁） */
-    private var sessionRepo: GitRepository? = null
-    private val repo: GitRepository
-        get() = sessionRepo ?: repoProvider().also { sessionRepo = it }
     private var serverSocket: ServerSocket? = null
     private val running = AtomicBoolean(false)
     /**
@@ -127,6 +124,15 @@ class FtpServer(
         private var pendingUser: String? = null
         private var cwd = "/"
 
+        /**
+         * 会话级仓库缓存：连接期间复用同一个 repo 实例；会话结束即丢弃，
+         * 下次连接重新经 MountPointManager 获取（避免旧实现把 repo 缓存在
+         * FtpServer 实例上，空闲回收/配置切换后仍握着过期仓库对象）。
+         */
+        private var sessionRepo: GitRepository? = null
+        private val repo: GitRepository
+            get() = sessionRepo ?: repoProvider().also { sessionRepo = it }
+
         private var passiveServer: ServerSocket? = null
         private var activeAddress: InetAddress? = null
         private var activePort: Int = 0
@@ -187,6 +193,7 @@ class FtpServer(
                     writeRaw(" EPSV\r\n")
                     writeRaw(" PASV\r\n")
                     writeRaw(" REST STREAM\r\n")
+                    writeRaw(" MLST MLSD\r\n")
                     writeRaw("211 End\r\n")
                     true
                 }
@@ -200,6 +207,32 @@ class FtpServer(
                 }
                 "SYST" -> {
                     reply(215, "UNIX Type: L8")
+                    true
+                }
+                // 常见客户端（Android 文件管理器等）会发的命令：不支持时回 502 可能导致客户
+                // 端认为服务器不可用/上传失败，这里对无副作用的命令宽容处理。
+                "SITE" -> {
+                    reply(200, "OK")
+                    true
+                }
+                "ALLO" -> {
+                    reply(202, "OK")
+                    true
+                }
+                "MODE", "STRU" -> {
+                    reply(200, "OK")
+                    true
+                }
+                "ABOR" -> {
+                    reply(226, "中止完成")
+                    true
+                }
+                "MLSD" -> {
+                    doMlsd(arg)
+                    true
+                }
+                "MLST" -> {
+                    doMlst(arg)
                     true
                 }
                 "TYPE" -> {
@@ -328,7 +361,8 @@ class FtpServer(
             return try {
                 val base = if (raw.startsWith("/")) "" else cwd.trimEnd('/')
                 repo.normalize(base + "/" + raw)
-            } catch (e: IOException) {
+            } catch (e: Exception) {
+                // 仓库未激活/网络失败时退回当前目录，绝不让异常冒出 dispatch 断开整个会话
                 cwd
             }
         }
@@ -354,24 +388,14 @@ class FtpServer(
             // 仅监听回环时，PASV 数据连接地址也必须通告为 127.0.0.1，
             // 否则客户端会去连接局域网 IP 导致数据连接失败。
             if (bindAddress == "127.0.0.1") return "127.0.0.1"
-            return try {
-                val ifaces = java.net.NetworkInterface.getNetworkInterfaces()
-                var candidate: String? = null
-                for (iface in ifaces) {
-                    if (!iface.isUp || iface.isLoopback) continue
-                    for (addr in iface.inetAddresses) {
-                        val ip = addr.hostAddress ?: continue
-                        if (ip.contains(':')) continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
-                            return ip
-                        }
-                        if (candidate == null) candidate = ip
-                    }
-                }
-                candidate ?: socket.localAddress.hostAddress ?: "127.0.0.1"
-            } catch (e: Exception) {
-                socket.localAddress?.hostAddress ?: "127.0.0.1"
+            // 优先使用控制连接在本机这一侧的地址：它就是客户端实际连到的网卡 IP，
+            // 多网卡 / 热点 / VPN 场景下不会通告错地址导致数据连接失败。
+            try {
+                val local = socket.localAddress?.hostAddress
+                if (local != null && !local.contains(':') && !local.startsWith("0.")) return local
+            } catch (_: Exception) {
             }
+            return NetUtils.lanIpv4() ?: "127.0.0.1"
         }
 
         private fun openPassive() {
@@ -471,6 +495,77 @@ class FtpServer(
 
         // ---------- 目录与文件 ----------
 
+        /** MLSD/MLST 的 facts 串（RFC 3659） */
+        private fun mlsxFacts(e: VfsNode, time: String): String =
+            if (e.isDirectory) {
+                "type=dir;size=0;modify=$time;perm=flcdmpe;"
+            } else {
+                "type=file;size=${e.size};modify=$time;perm=adfrw;"
+            }
+
+        /**
+         * MLSD：机器可读目录列表。现代 Android 文件管理器 / 同步客户端常用它替代 LIST；
+         * 旧实现回 502 会直接导致客户端目录列表/上传流程失败。
+         */
+        private fun doMlsd(arg: String) {
+            val target = resolve(arg)
+            val node = try {
+                repo.stat(target)
+            } catch (e: Exception) {
+                null
+            }
+            if (node == null || !node.isDirectory) {
+                reply(550, "路径不存在")
+                return
+            }
+            val entries = try {
+                repo.visibleList(target)
+            } catch (e: Exception) {
+                LogBus.warn("FTP MLSD 读取目录失败：$target → ${e.message}")
+                reply(550, "读取目录失败：${e.message}")
+                return
+            }
+            reply(150, "开始传输列表")
+            val dataSocket = openDataSocket() ?: return
+            try {
+                val time = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
+                val sb = StringBuilder()
+                for (e in entries) {
+                    sb.append(mlsxFacts(e, time)).append(' ').append(e.name).append("\r\n")
+                }
+                val out = dataSocket.getOutputStream()
+                out.write(sb.toString().toByteArray(StandardCharsets.UTF_8))
+                out.flush()
+                dataSocket.close()
+                ServerController.addTraffic(0, sb.length.toLong())
+                reply(226, "传输完成")
+            } catch (e: IOException) {
+                try {
+                    dataSocket.close()
+                } catch (_: IOException) {
+                }
+                reply(426, "连接中断：${e.message}")
+            }
+        }
+
+        /** MLST：单条路径的 facts 响应 */
+        private fun doMlst(arg: String) {
+            val target = resolve(arg)
+            val node = try {
+                repo.stat(target)
+            } catch (e: Exception) {
+                null
+            }
+            if (node == null) {
+                reply(550, "路径不存在")
+                return
+            }
+            val time = SimpleDateFormat("yyyyMMddHHmmss", Locale.US).format(Date())
+            writeRaw("250-Listing $target\r\n")
+            writeRaw(" ${mlsxFacts(node, time)} $target\r\n")
+            writeRaw("250 End\r\n")
+        }
+
         private fun doList(arg: String, detailed: Boolean) {
             val target = resolve(arg)
             val node = try {
@@ -483,7 +578,14 @@ class FtpServer(
                 return
             }
             val entries: List<VfsNode> = if (node.isDirectory) {
-                repo.visibleList(target)
+                try {
+                    repo.visibleList(target)
+                } catch (e: Exception) {
+                    // 读取目录失败只回错误码，不能让异常冒出 dispatch 导致整条会话被静默断开
+                    LogBus.warn("FTP LIST 读取目录失败：$target → ${e.message}")
+                    reply(426, "读取目录失败（可重试）：${e.message}")
+                    return
+                }
             } else {
                 listOf(node)
             }
@@ -514,6 +616,10 @@ class FtpServer(
                 ServerController.addTraffic(0, sb.length.toLong())
                 reply(226, "传输完成")
             } catch (e: IOException) {
+                try {
+                    dataSocket.close()
+                } catch (_: IOException) {
+                }
                 reply(426, "连接中断：${e.message}")
             }
         }
@@ -567,7 +673,7 @@ class FtpServer(
                     dataSocket.close()
                 } catch (_: IOException) {
                 }
-                reply(550, "读取失败：${e.message}")
+                reply(426, "读取失败（可重试）：${e.message}")
             }
         }
 
@@ -577,6 +683,10 @@ class FtpServer(
                 reply(550, "非法目标")
                 return
             }
+            // 客户端可能先发 REST 再发 STOR（断点续传）。restartOffset 必须在本命令内消费并清零，
+            // 否则会残留到下一次 RETR 造成下载截断。
+            val restart = if (append) 0L else restartOffset
+            restartOffset = 0
             reply(150, "请发送数据")
             val dataSocket = openDataSocket() ?: return
             try {
@@ -595,6 +705,20 @@ class FtpServer(
                     LogBus.info("FTP 上传已写入 GitHub：$path（${node.size} 字节）")
                     dataSocket.close()
                     ServerController.addTraffic((node.size - oldBytes.size).coerceAtLeast(0), 0)
+                    reply(226, "上传完成")
+                } else if (restart > 0 && repo.exists(path)) {
+                    // REST + STOR 断点续传：保留旧文件前 restart 字节，后面拼接数据连接的新数据。
+                    val oldBytes = repo.read(path)
+                    val keep = minOf(restart, oldBytes.size.toLong()).toInt()
+                    LogBus.info("FTP REST 续传上传 → $path（保留前缀 ${keep}B + 新数据）")
+                    val seq = java.io.SequenceInputStream(
+                        java.io.ByteArrayInputStream(oldBytes.copyOfRange(0, keep)),
+                        dataSocket.getInputStream(),
+                    )
+                    val node = repo.writeStream(path, seq)
+                    LogBus.info("FTP 上传已写入 GitHub：$path（${node.size} 字节）")
+                    dataSocket.close()
+                    ServerController.addTraffic((node.size - keep).coerceAtLeast(0), 0)
                     reply(226, "上传完成")
                 } else {
                     // 常规 STOR：流式转发——数据连接收到的字节边收边 base64 推给 GitHub
@@ -622,13 +746,22 @@ class FtpServer(
                 } catch (_: IOException) {
                 }
                 reply(552, "内存不足，请关闭其他应用后重试")
+            } catch (e: GitHubApiException) {
+                LogBus.error("FTP 写入失败：${path} → GitHub ${e.code} ${e.message}")
+                try {
+                    dataSocket.close()
+                } catch (_: IOException) {
+                }
+                // 401/404 属永久性错误；其余（5xx/限流/冲突）用 426 告诉客户端可重试
+                val permanent = e.code == 401 || e.code == 404
+                reply(if (permanent) 550 else 426, "写入失败：${e.message}")
             } catch (e: Exception) {
                 LogBus.error("FTP 写入失败：${path} → ${e.message}")
                 try {
                     dataSocket.close()
                 } catch (_: IOException) {
                 }
-                reply(550, "写入失败：${e.message}")
+                reply(426, "写入失败（可重试）：${e.message}")
             }
         }
 

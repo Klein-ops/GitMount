@@ -1,6 +1,7 @@
 package com.kleinops.gitmount.data
 
 import android.util.Base64
+import com.kleinops.gitmount.service.LogBus
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
@@ -81,11 +82,20 @@ data class RepoInfo(
  */
 class GitHubClient(private val token: String) {
 
-    private val client = OkHttpClient.Builder()
-        .connectTimeout(15, TimeUnit.SECONDS)
-        .readTimeout(120, TimeUnit.SECONDS)
-        .writeTimeout(120, TimeUnit.SECONDS)
-        .build()
+    companion object {
+        /**
+         * 全应用共享的 OkHttpClient：连接池/线程池复用，避免每激活一个挂载点就新建一整套。
+         * 网络稳定性：允许连接层失败重试；请求级重试（含 5xx/限流）在 execute 里统一做。
+         */
+        private val sharedClient: OkHttpClient = OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(120, TimeUnit.SECONDS)
+            .writeTimeout(120, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
+
+    private val client = sharedClient
 
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
 
@@ -97,16 +107,76 @@ class GitHubClient(private val token: String) {
         .addHeader("Accept", "application/vnd.github+json")
         .addHeader("X-GitHub-Api-Version", "2022-11-28")
 
-    private fun execute(builder: Request.Builder): String {
-        // OkHttp Request.Builder 的 get/post/put/delete 均返回 Builder 本身，
-        // 需要显式 build() 得到 Request 才能交给 Call。
-        client.newCall(builder.build()).execute().use { resp ->
-            val body = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
+    /**
+     * 执行请求并返回响应体。
+     *
+     * 稳定性优先：移动网络下 GitHub 偶发断连、5xx、限流很常见，单次失败直接抛给
+     * FTP/WebDAV 客户端就会表现为"读写文件失败"。这里对网络异常、5xx、429、
+     * 以及带 Retry-After 的 403（次要限流）做最多 [maxAttempts] 次退避重试。
+     *
+     * 注意：InputStream 流式上传的请求体不可重放，调用方必须传 maxAttempts = 1。
+     */
+    private fun execute(builder: Request.Builder, maxAttempts: Int = 3): String {
+        var attempt = 1
+        while (true) {
+            try {
+                // OkHttp Request.Builder 的 get/post/put/delete 均返回 Builder 本身，
+                // 需要显式 build() 得到 Request 才能交给 Call。
+                val resp = client.newCall(builder.build()).execute()
+                var code = 0
+                var successful = false
+                var body = ""
+                var retryAfterSec: Long? = null
+                try {
+                    code = resp.code
+                    successful = resp.isSuccessful
+                    body = resp.body?.string().orEmpty()
+                    retryAfterSec = resp.header("Retry-After")?.trim()?.toLongOrNull()
+                } finally {
+                    resp.close()
+                }
+                if (successful) return body
                 val msg = extractErrorMessage(body)
-                throw GitHubApiException(resp.code, msg)
+                val rateLimited = code == 403 && (retryAfterSec != null ||
+                    msg.contains("rate limit", ignoreCase = true) ||
+                    msg.contains("secondary", ignoreCase = true))
+                val retryable = code >= 500 || code == 429 || rateLimited
+                if (retryable && attempt < maxAttempts) {
+                    val waitMs = retryDelayMs(attempt, retryAfterSec)
+                    LogBus.warn("GitHub API 返回 $code（$msg），${waitMs}ms 后重试（第 $attempt 次）")
+                    sleepQuietly(waitMs)
+                    attempt++
+                    continue
+                }
+                throw GitHubApiException(code, msg)
+            } catch (e: IOException) {
+                // GitHubApiException 继承 IOException：业务错误不重试
+                if (e is GitHubApiException) throw e
+                if (attempt < maxAttempts) {
+                    val waitMs = retryDelayMs(attempt, null)
+                    LogBus.warn("GitHub 网络异常（${e.message}），${waitMs}ms 后重试（第 $attempt 次）")
+                    sleepQuietly(waitMs)
+                    attempt++
+                    continue
+                }
+                throw e
             }
-            return body
+        }
+    }
+
+    /** 重试等待：优先尊重 Retry-After（封顶 5 秒，避免请求线程长时间阻塞），否则线性退避 */
+    private fun retryDelayMs(attempt: Int, retryAfterSec: Long?): Long {
+        if (retryAfterSec != null && retryAfterSec > 0) {
+            return retryAfterSec.coerceAtMost(5L) * 1000L
+        }
+        return 600L * attempt
+    }
+
+    private fun sleepQuietly(ms: Long) {
+        try {
+            Thread.sleep(ms)
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -385,7 +455,11 @@ class GitHubClient(private val token: String) {
             authRequest(url).put(body)
         )
         val o = JSONObject(resp)
-        return FileMeta(o.optString("sha"), content.size.toLong())
+        // PUT 响应结构为 {content:{...,sha,size}, commit:{...}}：sha/size 在 content 内，
+        // 顶层没有 sha（旧实现读顶层得到空字符串）。这里优先读 content，再回退顶层。
+        val c = o.optJSONObject("content")
+        val sha = c?.optString("sha").orEmpty().ifBlank { o.optString("sha") }
+        return FileMeta(sha, c?.optLong("size") ?: content.size.toLong())
     }
 
     /**
@@ -405,6 +479,8 @@ class GitHubClient(private val token: String) {
         sha: String?,
         message: String,
         branch: String,
+        /** 已知总字节数（WebDAV 的 Content-Length）：给出准确 Content-Length，避免 chunked 被中间代理拒绝 */
+        expectedSize: Long? = null,
     ): FileMeta {
         val payload = JSONObject()
             .put("message", message)
@@ -412,9 +488,12 @@ class GitHubClient(private val token: String) {
         sha?.let { payload.put("sha", it) }
         val url = url("/repos/$owner/$repo/contents/${encodePath(path)}")
 
-        val body = StreamingBase64RequestBody(payload, "content", input, GitRepository.MAX_FILE_SIZE)
+        val body = StreamingBase64RequestBody(
+            payload, "content", input, GitRepository.MAX_FILE_SIZE, expectedSize,
+        )
+        // 流式请求体不可重放：禁止 execute 做请求重试（OkHttp 层也通过 isOneShot 禁止重发）
         val resp = execute(
-            authRequest(url).put(body)
+            authRequest(url).put(body), maxAttempts = 1
         )
         val o = JSONObject(resp)
         // PUT 响应结构为 {content:{...,sha,size}, commit:{...}}，sha/size 在 content 内
@@ -536,13 +615,25 @@ private class StreamingBase64RequestBody(
     private val input: java.io.InputStream,
     /** 本地拦截阈值：流式上传无法预知总长度，转发时累计计数，超过立即抛异常掐断 */
     private val maxBytes: Long,
+    /** 已知总字节数（如 WebDAV 的 Content-Length）；null = 长度未知，走 chunked */
+    private val expectedSize: Long? = null,
 ) : RequestBody() {
 
     override fun contentType(): okhttp3.MediaType? =
         "application/json; charset=utf-8".toMediaType()
 
-    /** 返回 -1 = 长度未知 → OkHttp 对该请求体使用 chunked 传输 */
-    override fun contentLength(): Long = -1L
+    /** 流式上游只能消费一次：禁止 OkHttp 在连接失败时静默重放已读过的流 */
+    override fun isOneShot(): Boolean = true
+
+    /**
+     * 已知总长度时返回准确 Content-Length（head + base64 长度 + tail），
+     * 避免部分 WebDAV 中间代理/服务对 chunked 请求体处理不稳定；未知时返回 -1 走 chunked。
+     */
+    override fun contentLength(): Long {
+        val size = expectedSize ?: return -1L
+        if (size <= 0L) return -1L
+        return headBytes().size + ((size + 2L) / 3L) * 4L + tailBytes().size
+    }
 
     override fun writeTo(sink: BufferedSink) {
         sink.write(headBytes())
