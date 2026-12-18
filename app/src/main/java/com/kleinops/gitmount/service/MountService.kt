@@ -412,16 +412,17 @@ class MountService : Service() {
         val main = mountPoints.first()
         val mainMode = runCatching { ServerMode.valueOf(main.mode) }.getOrDefault(ServerMode.WEBDAV)
         val st = ServerController.state.value
-        // 局域网 IP 按"是否存在任一非仅本机的挂载点"计算：
-        // 只要还有挂载点监听局域网，就保留 IP 供主界面展示，不随主挂载点的 loopback 设置清空
-        val anyLan = mountPoints.any { !it.effectiveLoopback(settings.loopbackOnly) }
+        // State.lanIp 始终保留当前局域网 IP（仅本机访问时由界面按各挂载点显示 127.0.0.1）。
+        // 不能按"是否还有局域网挂载点"清空：全仅本机时清空会让网络回调每次把"无 → IP"
+        // 当成 IP 变化，反复读配置 + 更新通知 + 刷日志（实测每天上千条）。
+        val lanIp = st.lanIp ?: NetUtils.lanIpv4()
         ServerController.update {
             it.copy(
                 mode = mainMode,
                 port = main.port,
                 username = main.username,
                 password = main.password,
-                lanIp = if (anyLan) (st.lanIp ?: NetUtils.lanIpv4()) else null,
+                lanIp = lanIp,
                 loopbackOnly = settings.loopbackOnly,
             )
         }
@@ -573,10 +574,10 @@ class MountService : Service() {
 
                     val globalLoopback = settings.loopbackOnly
 
-                    // 局域网 IP：只要存在任意一个“非仅本机”的挂载点就计算局域网地址；
-                    // 全部挂载点均仅本机时为 null（通知/主界面据此显示 127.0.0.1 或不显示地址）。
-                    val anyLan = mountPoints.any { !it.effectiveLoopback(globalLoopback) }
-                    val lanIp = if (anyLan) NetUtils.lanIpv4() else null
+                    // 局域网 IP：始终解析当前局域网地址写入 State（是否展示由界面按各挂载点是否
+                    // 仅本机决定）。不能在全仅本机时置 null——那样网络回调会把"无→IP"
+                    // 误判成 IP 变化，导致每几秒重复读配置/刷通知/刷日志。
+                    val lanIp = NetUtils.lanIpv4()
 
                     // 为每个挂载点起空壳监听（不建仓库；认证通过后经 MountPointManager 懒激活）。
                     // 绑定地址按挂载点算：全局强制仅本机时全部用 127.0.0.1；否则按各挂载点单独开关。
