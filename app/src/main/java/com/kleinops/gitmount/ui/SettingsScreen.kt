@@ -1,5 +1,6 @@
 package com.kleinops.gitmount.ui
 
+import android.app.NotificationManager
 import android.content.Intent
 import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -33,6 +34,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +45,9 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.kleinops.gitmount.R
 import com.kleinops.gitmount.service.LogBus
@@ -66,6 +71,19 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val settings by vm.settings.collectAsStateWithLifecycle()
     val server by vm.serverState.collectAsStateWithLifecycle()
     val context = LocalContext.current
+
+    // 通知权限当前状态：从系统设置返回本页（ON_RESUME）时重新检测，保证显示最新状态
+    val lifecycleOwner = LocalLifecycleOwner.current
+    var notificationsEnabled by remember { mutableStateOf(areNotificationsEnabled(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsEnabled = areNotificationsEnabled(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     var loopbackOnly by remember(settings.loopbackOnly) { mutableStateOf(settings.loopbackOnly) }
     var hideFromRecents by remember(settings.hideFromRecents) { mutableStateOf(settings.hideFromRecents) }
@@ -221,6 +239,15 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                         Text(
                             stringResourceSafe(R.string.settings_bg_notif_title),
                             style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            stringResourceSafe(
+                                if (notificationsEnabled) R.string.settings_bg_notif_state_on
+                                else R.string.settings_bg_notif_state_off
+                            ),
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (notificationsEnabled) MaterialTheme.colorScheme.primary
+                            else MaterialTheme.colorScheme.error,
                         )
                         Text(
                             stringResourceSafe(R.string.settings_bg_notif_desc),
@@ -475,3 +502,9 @@ private fun SettingSwitchRow(
 /** 直接取字符串资源（本页部分文案从 strings.xml 复用） */
 @Composable
 private fun stringResourceSafe(id: Int): String = androidx.compose.ui.res.stringResource(id)
+
+/** 检测本应用当前是否允许发送通知（与系统设置里的通知总开关一致） */
+private fun areNotificationsEnabled(context: android.content.Context): Boolean {
+    val nm = context.getSystemService(android.content.Context.NOTIFICATION_SERVICE) as? NotificationManager
+    return nm?.areNotificationsEnabled() ?: true
+}

@@ -16,6 +16,8 @@
     <string name="settings_bg_notif_desc">前台服务运行时系统会强制显示常驻通知；如需完全隐藏，请前往系统设置关闭本应用的通知权限</string>
     <string name="settings_bg_notif_btn">前往设置</string>
     <string name="settings_bg_notif_err">无法打开通知设置</string>
+    <string name="settings_bg_notif_state_on">当前状态：已允许通知</string>
+    <string name="settings_bg_notif_state_off">当前状态：已禁止通知</string>
 
 
     <string name="settings_bg_hide_from_recents">后台隐藏（最近任务不可见）</string>
