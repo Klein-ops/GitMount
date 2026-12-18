@@ -43,7 +43,6 @@ class MountService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "gitmount_server"
-        private const val CHANNEL_SILENT_ID = "gitmount_server_silent"
         private const val NOTIF_ID = 1001
 
         const val ACTION_START = "com.kleinops.gitmount.action.START"
@@ -173,10 +172,6 @@ class MountService : Service() {
     private var reclaimJob: Job? = null
     private lateinit var settingsRepo: SettingsRepository
 
-    /** true = 隐藏前台服务常驻通知（用静默渠道），启动后从设置读取 */
-    @Volatile
-    private var hiddenNotification = false
-
     /** 网络变化监听：Wi-Fi 断开/重连、IP 变更时自动刷新通知里的端点地址 */
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
@@ -267,7 +262,7 @@ class MountService : Service() {
                 persistIntent(this, enabled = false)
                 // 若本服务是通过 startForegroundService 拉起的，必须先 startForeground
                 // 才能安全退出，否则系统会抛 "did not then call Service.startForeground()"。
-                startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_stopped), null, hiddenNotification))
+                startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_stopped), null))
                 shutdownServers()
                 stopSelf()
                 return START_NOT_STICKY
@@ -276,7 +271,7 @@ class MountService : Service() {
                 // 用最新保存的设置重启（模式/端口/账号/仓库变更后立即生效，
                 // 不再要求用户手动停止再启动）。
                 LogBus.info("收到重启指令，按最新设置重启服务…")
-                startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_starting), null, hiddenNotification))
+                startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_starting), null))
                 restartServers()
                 return START_STICKY
             }
@@ -315,7 +310,7 @@ class MountService : Service() {
                         // 系统重建的前台服务也先补一次 startForeground，避免恢复期间被判定非前台
                         startForeground(
                             NOTIF_ID,
-                            buildNotification(getString(R.string.notif_starting), null, hiddenNotification),
+                            buildNotification(getString(R.string.notif_starting), null),
                         )
                         startServers()
                     } else {
@@ -531,7 +526,7 @@ class MountService : Service() {
             return
         }
         ServerController.update { it.copy(starting = true, error = null) }
-        startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_starting), null, hiddenNotification))
+        startForeground(NOTIF_ID, buildNotification(getString(R.string.notif_starting), null))
 
         startJob?.cancel()
         startJob = scope.launch {
@@ -542,7 +537,6 @@ class MountService : Service() {
                     val settings = withTimeoutOrNull(SETTINGS_READ_TIMEOUT_MS) {
                         settingsRepo.settings.first()
                     } ?: throw IllegalStateException("读取配置超时，请重试")
-                    hiddenNotification = settings.hideNotification
 
                     val mountPoints = settings.mountPoints.filter { it.isUsable(settings.sharedToken) }
                     if (mountPoints.isEmpty()) {
@@ -748,23 +742,14 @@ class MountService : Service() {
                 setShowBadge(false)
             }
             manager.createNotificationChannel(channel)
-
-            // 静默渠道：隐藏通知时使用（Android 8+ 最低优先级，不响铃不震动、不常驻状态栏）
-            val silent = NotificationChannel(
-                CHANNEL_SILENT_ID,
-                getString(R.string.channel_silent_name),
-                NotificationManager.IMPORTANCE_MIN,
-            ).apply {
-                description = getString(R.string.channel_silent_desc)
-                setShowBadge(false)
-                enableVibration(false)
-                setSound(null, null)
-            }
-            manager.createNotificationChannel(silent)
         }
     }
 
-    private fun buildNotification(title: String, content: String?, hidden: Boolean): Notification {
+    /**
+     * 前台服务通知（系统强制显示，应用内不再提供"隐藏通知"开关）。
+     * 需要完全不显示通知时，由用户在系统设置里关闭本应用的通知权限（见设置页「通知权限」）。
+     */
+    private fun buildNotification(title: String, content: String?): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -781,26 +766,21 @@ class MountService : Service() {
             PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
         )
 
-        // 隐藏通知：用静默渠道，标题内容简化（前台服务通知系统强制存在，但用 MIN 渠道几乎不可见）
-        val builder = if (hidden) {
-            NotificationCompat.Builder(this, CHANNEL_SILENT_ID)
-        } else {
-            NotificationCompat.Builder(this, CHANNEL_ID)
-        }
+        val builder = NotificationCompat.Builder(this, CHANNEL_ID)
         return builder
             .setSmallIcon(R.drawable.ic_notification)
-            .setContentTitle(if (hidden) getString(R.string.app_name) else title)
-            .setContentText(if (hidden) null else content)
+            .setContentTitle(title)
+            .setContentText(content)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openIntent)
-            .setPriority(if (hidden) NotificationCompat.PRIORITY_MIN else NotificationCompat.PRIORITY_LOW)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
             .addAction(0, getString(R.string.notif_action_stop), stopIntent)
             .build()
     }
 
     private fun updateNotification(title: String, content: String?) {
         val manager = getSystemService(NotificationManager::class.java)
-        manager.notify(NOTIF_ID, buildNotification(title, content, hiddenNotification))
+        manager.notify(NOTIF_ID, buildNotification(title, content))
     }
 }

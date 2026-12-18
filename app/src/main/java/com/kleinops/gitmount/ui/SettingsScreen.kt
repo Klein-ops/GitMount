@@ -68,7 +68,6 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
     val context = LocalContext.current
 
     var loopbackOnly by remember(settings.loopbackOnly) { mutableStateOf(settings.loopbackOnly) }
-    var hideNotification by remember(settings.hideNotification) { mutableStateOf(settings.hideNotification) }
     var hideFromRecents by remember(settings.hideFromRecents) { mutableStateOf(settings.hideFromRecents) }
     var autoStart by remember(settings.autoStart) { mutableStateOf(settings.autoStart) }
 
@@ -87,6 +86,32 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                 android.widget.Toast.makeText(
                     context,
                     context.getString(R.string.settings_bg_battery_err),
+                    android.widget.Toast.LENGTH_SHORT,
+                ).show()
+            }
+        }
+    }
+
+    /** 跳转系统通知设置页：前台服务通知由系统强制显示，需要完全隐藏只能关闭本应用的通知权限 */
+    fun openNotificationSettings() {
+        val pkg = context.packageName
+        runCatching {
+            context.startActivity(
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, pkg)
+            )
+        }.onFailure {
+            runCatching {
+                context.startActivity(
+                    Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        android.net.Uri.parse("package:$pkg"),
+                    )
+                )
+            }.onFailure {
+                android.widget.Toast.makeText(
+                    context,
+                    context.getString(R.string.settings_bg_notif_err),
                     android.widget.Toast.LENGTH_SHORT,
                 ).show()
             }
@@ -187,13 +212,26 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                     onCheckedChange = { loopbackOnly = it },
                 )
                 Spacer(Modifier.height(6.dp))
-                SettingSwitchRow(
-                    title = stringResourceSafe(R.string.settings_bg_hide_notif),
-                    desc = stringResourceSafe(R.string.settings_bg_hide_notif_desc),
-                    // 开关语义：打开 = 显示常驻通知（!hideNotification）
-                    checked = !hideNotification,
-                    onCheckedChange = { show -> hideNotification = !show },
-                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            stringResourceSafe(R.string.settings_bg_notif_title),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Text(
+                            stringResourceSafe(R.string.settings_bg_notif_desc),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    TextButton(onClick = { openNotificationSettings() }) {
+                        Text(stringResourceSafe(R.string.settings_bg_notif_btn))
+                    }
+                }
                 Spacer(Modifier.height(6.dp))
                 SettingSwitchRow(
                     title = stringResourceSafe(R.string.settings_bg_hide_from_recents),
@@ -234,14 +272,12 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
             Spacer(Modifier.height(4.dp))
             Button(
                 onClick = {
-                    // 仅本机访问 / 常驻通知会直接影响运行中的服务与通知，需要时自动重启；
+                    // 仅本机访问会直接影响运行中的服务监听地址，需要时自动重启；
                     // 后台隐藏由 MainActivity.onResume 动态生效，自启动下次打开 App 生效，均无需重启。
                     val restartNeeded = server.running &&
-                        (loopbackOnly != settings.loopbackOnly ||
-                            hideNotification != settings.hideNotification)
+                        loopbackOnly != settings.loopbackOnly
                     vm.saveBackgroundSettings(
                         loopbackOnly = loopbackOnly,
-                        hideNotification = hideNotification,
                         autoStart = autoStart,
                         hideFromRecents = hideFromRecents,
                         onSaved = {

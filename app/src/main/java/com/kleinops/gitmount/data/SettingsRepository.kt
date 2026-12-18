@@ -34,8 +34,6 @@ data class AppSettings(
      *  开启时无视各挂载点的单独开关、一律仅本机可访问；
      *  关闭时按各挂载点的单独开关（MountPointConfig.loopbackOnly）生效。 */
     val loopbackOnly: Boolean = false,
-    /** true = 隐藏前台服务常驻通知（改用静默渠道）。默认 true：常驻通知默认关闭（全局设置） */
-    val hideNotification: Boolean = true,
     /** true = 从最近任务列表隐藏本应用（后台运行时在任务切换界面不可见）（全局设置） */
     val hideFromRecents: Boolean = false,
     /** true = 打开 App 时自动启动服务（全局设置） */
@@ -184,7 +182,6 @@ class SettingsRepository(private val context: Context) {
         val USERNAME = stringPreferencesKey("username")
         val PASSWORD = stringPreferencesKey("password")
         val LOOPBACK_ONLY = booleanPreferencesKey("loopback_only")
-        val HIDE_NOTIFICATION = booleanPreferencesKey("hide_notification")
         val HIDE_FROM_RECENTS = booleanPreferencesKey("hide_from_recents")
         val AUTO_START = booleanPreferencesKey("auto_start")
         val SERVICE_ENABLED = booleanPreferencesKey("service_enabled")
@@ -212,7 +209,6 @@ class SettingsRepository(private val context: Context) {
             .ifBlank { mountPoints.firstOrNull { it.token.isNotBlank() }?.token ?: "" }
         AppSettings(
             loopbackOnly = p[Keys.LOOPBACK_ONLY] ?: false,
-            hideNotification = p[Keys.HIDE_NOTIFICATION] ?: true,
             hideFromRecents = p[Keys.HIDE_FROM_RECENTS] ?: false,
             autoStart = p[Keys.AUTO_START] ?: true,
             serviceEnabled = p[Keys.SERVICE_ENABLED] ?: false,
@@ -442,18 +438,17 @@ class SettingsRepository(private val context: Context) {
     }
 
     /**
-     * 保存网络与后台类设置（仅本机访问、常驻通知、后台隐藏、自启动）。
+     * 保存网络与后台类设置（仅本机访问、后台隐藏、自启动）。
      * 由右上角「设置」页维护；服务本身运行参数（协议/端口/账号）在 [saveServiceConfig]。
+     * 通知不再提供开关：前台服务通知由系统强制显示，需要隐藏请在系统设置关闭通知权限。
      */
     suspend fun saveBackgroundSettings(
         loopbackOnly: Boolean,
-        hideNotification: Boolean,
         autoStart: Boolean,
         hideFromRecents: Boolean = false,
     ) {
         context.dataStore.edit { p ->
             p[Keys.LOOPBACK_ONLY] = loopbackOnly
-            p[Keys.HIDE_NOTIFICATION] = hideNotification
             p[Keys.AUTO_START] = autoStart
             p[Keys.HIDE_FROM_RECENTS] = hideFromRecents
         }
@@ -485,7 +480,6 @@ class SettingsRepository(private val context: Context) {
 
         val cfg = org.json.JSONObject()
         cfg.put("loopbackOnly", s.loopbackOnly)
-        cfg.put("hideNotification", s.hideNotification)
         cfg.put("hideFromRecents", s.hideFromRecents)
         cfg.put("autoStart", s.autoStart)
         cfg.put("serviceEnabled", s.serviceEnabled)
@@ -571,7 +565,7 @@ class SettingsRepository(private val context: Context) {
             if (shared.isBlank()) p.remove(Keys.SHARED_TOKEN)
             else p[Keys.SHARED_TOKEN] = TokenCrypto.encrypt(shared)
             p[Keys.LOOPBACK_ONLY] = cfg.optBoolean("loopbackOnly", false)
-            p[Keys.HIDE_NOTIFICATION] = cfg.optBoolean("hideNotification", true)
+            // 旧备份里的 hideNotification 字段忽略（通知不再有应用内开关）
             p[Keys.HIDE_FROM_RECENTS] = cfg.optBoolean("hideFromRecents", false)
             p[Keys.AUTO_START] = cfg.optBoolean("autoStart", true)
             p[Keys.SERVICE_ENABLED] = cfg.optBoolean("serviceEnabled", false)

@@ -420,18 +420,16 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** 保存右上角设置页的网络与后台选项，落盘完成后回调 */
     fun saveBackgroundSettings(
         loopbackOnly: Boolean,
-        hideNotification: Boolean,
         autoStart: Boolean,
         hideFromRecents: Boolean,
         onSaved: () -> Unit = {},
     ) {
         viewModelScope.launch {
             settingsRepo.saveBackgroundSettings(
-                loopbackOnly, hideNotification, autoStart, hideFromRecents,
+                loopbackOnly, autoStart, hideFromRecents,
             )
             LogBus.info(
                 "后台设置已保存：${if (loopbackOnly) "仅本机" else "局域网"} / " +
-                    "${if (hideNotification) "隐藏通知" else "常驻通知"} / " +
                     "${if (hideFromRecents) "后台隐藏" else "任务列表可见"} / " +
                     "${if (autoStart) "自启动开" else "自启动关"}"
             )
