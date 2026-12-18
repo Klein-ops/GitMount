@@ -24,7 +24,8 @@ data class VfsNode(
  * 1. 路径统一为以 "/" 开头、不以 "/" 结尾、无 ".." 的内部形式，对外（FTP/WebDAV）可自由转换。
  * 2. 目录列表做短 TTL 缓存，避免文件管理器反复刷新打爆 GitHub 5000 次/小时配额。
  * 3. GitHub 没有真正的空目录，删除一个目录的最后一项时，用 .gitkeep 占位保住目录结构。
- * 4. 写操作之后主动失效相关缓存，保证同一会话内读到最新数据。
+ * 4. 写操作之后主动失效相关缓存，并通过仓库级 epoch 让同一仓库的其他挂载点实例
+ *    也立即失效缓存（多个挂载点可绑定同一仓库，各自持有独立 GitRepository 实例）。
  */
 class GitRepository(
     private val client: GitHubClient,
@@ -36,8 +37,12 @@ class GitRepository(
     companion object {
         const val KEEP_FILE = ".gitkeep"
 
-        /** 目录列表缓存有效期：30s（文件管理器反复刷新列表是配额消耗大头） */
-        private const val CACHE_TTL_MS = 30_000L
+        /**
+         * 目录列表缓存有效期：10s。GitHub 配额充足，这里不需要用长缓存省配额：
+         * 写操作会通过仓库级 epoch 立即失效缓存，TTL 只兜底"外部（网页端/其他设备）
+         * 直接改仓库"的场景，缩短到 10s 让文件列表更快反映外部变化。
+         */
+        private const val CACHE_TTL_MS = 10_000L
 
         /**
          * 单文件上限：已取消 40MB 本地拦截（用户要求）。
@@ -50,8 +55,8 @@ class GitRepository(
          */
         const val MAX_FILE_SIZE = 100L * 1000 * 1000
 
-        /** 文件内容缓存仅用于 ≤1MB 的小文件 */
-        private const val FILE_CACHE_TTL_MS = 60_000L
+        /** 文件内容缓存仅用于 ≤1MB 的小文件；TTL 15s（写操作会通过 epoch 立即失效） */
+        private const val FILE_CACHE_TTL_MS = 15_000L
         private const val FILE_CACHE_MAX_ENTRIES = 64
         private const val FILE_CACHE_MAX_BYTES = 24L * 1024 * 1024
 
@@ -71,6 +76,19 @@ class GitRepository(
         private fun writeLockFor(owner: String, repo: String, branch: String) =
             repoWriteLocks.computeIfAbsent("$owner/$repo@$branch") {
                 java.util.concurrent.locks.ReentrantLock()
+            }
+
+        /**
+         * 仓库维度的缓存版本号（epoch）：多个挂载点可能绑定同一个 GitHub 仓库，
+         * 各自持有独立的 GitRepository 实例与内存缓存。任一实例写入/删除/建目录后
+         * 递增该仓库的 epoch，其他实例在下一次读写前发现 epoch 变化即清空自己的缓存，
+         * 避免"通过 FTP 上传成功，WebDAV 列表/读取仍命中旧缓存看不到新文件"。
+         */
+        private val repoEpochs = ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicLong>()
+
+        private fun epochFor(owner: String, repo: String, branch: String) =
+            repoEpochs.computeIfAbsent("$owner/$repo@$branch") {
+                java.util.concurrent.atomic.AtomicLong(0)
             }
     }
 
@@ -96,8 +114,29 @@ class GitRepository(
      */
     private val writeLock = writeLockFor(owner, repo, branch)
 
-    /** 每次对外操作前调用：超过空闲阈值则清空缓存，把内存还给系统 */
+    /** 本挂载点实例上次同步到的仓库缓存版本号 */
+    private val repoEpoch = epochFor(owner, repo, branch)
+
+    @Volatile
+    private var seenEpoch: Long = repoEpoch.get()
+
+    /**
+     * 同一仓库的其他挂载点实例发生过写入 → 本实例缓存的目录列表/文件内容可能已过期，
+     * 直接清空全部缓存，下一次读取自然重新请求 GitHub。
+     */
+    private fun syncRepoEpoch() {
+        val cur = repoEpoch.get()
+        if (cur != seenEpoch) {
+            seenEpoch = cur
+            dirCache.clear()
+            fileCache.clear()
+            fileCacheBytes.set(0)
+        }
+    }
+
+    /** 每次对外操作前调用：同步跨实例缓存版本；超过空闲阈值则清空缓存，把内存还给系统 */
     private fun reclaimIfIdle() {
+        syncRepoEpoch()
         val now = System.currentTimeMillis()
         if (now - lastActiveAt > IDLE_RECLAIM_MS) {
             dirCache.clear()
@@ -153,6 +192,9 @@ class GitRepository(
         if (normalized == "/") "/" else normalized.substringAfterLast('/')
 
     fun invalidate(path: String? = null) {
+        // 递增仓库级 epoch：同一仓库的其他挂载点实例下次读写前会自动清空自己的缓存。
+        // 同时把 seenEpoch 同步为最新值，避免本实例自己再多余清一次。
+        seenEpoch = repoEpoch.incrementAndGet()
         if (path == null) {
             dirCache.clear()
             fileCache.clear()
@@ -177,7 +219,9 @@ class GitRepository(
             fileCache.clear()
             fileCacheBytes.set(0)
         }
-        fileCache[norm] = FileCacheEntry(sha, bytes, System.currentTimeMillis())
+        val prev = fileCache.put(norm, FileCacheEntry(sha, bytes, System.currentTimeMillis()))
+        // 覆盖旧条目时要扣掉旧字节数，否则计数只增不减会误触发上限清空
+        if (prev != null) fileCacheBytes.addAndGet(-prev.bytes.size.toLong())
         fileCacheBytes.addAndGet(bytes.size.toLong())
     }
 
