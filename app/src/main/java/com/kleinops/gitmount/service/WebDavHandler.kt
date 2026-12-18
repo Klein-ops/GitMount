@@ -204,7 +204,27 @@ class WebDavHandler(
             return
         }
         if (node.isDirectory) {
-            exchange.respond(404)
+            // 目录存在时 HEAD 应回 200：部分客户端（实测 Via 浏览器同步）用 HEAD 探测目录，
+            // 回 404 会让它认为目录不存在而每次同步都重新 MKCOL。
+            if (exchange.method == "HEAD") {
+                exchange.respond(200, contentType = "httpd/unix-directory")
+            } else {
+                exchange.respond(404)
+            }
+            return
+        }
+        // HEAD 只需要元信息：stat 已经拿到 size/sha，不必把整个文件下载+解码一遍
+        // （旧实现 HEAD 大文件会完整 repo.read()，既慢又浪费 GitHub 流量）。
+        if (exchange.method == "HEAD") {
+            exchange.respond(
+                200,
+                contentType = mimeType(node.name),
+                extra = mapOf(
+                    "Content-Disposition" to "inline",
+                    "ETag" to "\"${node.sha}\"",
+                    "Content-Length" to node.size.toString(),
+                ),
+            )
             return
         }
         val bytes = try {
@@ -222,12 +242,6 @@ class WebDavHandler(
                 "ETag" to "\"${node.sha}\"",
             ),
         )
-        // HEAD 由 HttpServer 以 GET 相同逻辑执行，但避免发送 body 由上层判断
-        if (exchange.method == "HEAD") {
-            exchange.bodyBytes = ByteArray(0)
-            // 修正 Content-Length 为文件大小
-            exchange.responseHeaders["Content-Length"] = bytes.size.toString()
-        }
     }
 
     // ---------- PUT ----------
