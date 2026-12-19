@@ -5,6 +5,7 @@ import com.kleinops.gitmount.data.GitRepository
 import com.kleinops.gitmount.data.VfsNode
 import com.kleinops.gitmount.service.LogBus
 import java.io.BufferedReader
+import java.io.FileNotFoundException
 import java.io.IOException
 import java.io.InputStreamReader
 import java.io.OutputStream
@@ -371,8 +372,10 @@ class FtpServer(
             val target = resolve(arg)
             val node = try {
                 repo.stat(target)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP CWD 查询失败：$target → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node != null && node.isDirectory) {
                 cwd = target
@@ -511,8 +514,10 @@ class FtpServer(
             val target = resolve(arg)
             val node = try {
                 repo.stat(target)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP MLSD 查询失败：$target → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node == null || !node.isDirectory) {
                 reply(550, "路径不存在")
@@ -553,8 +558,10 @@ class FtpServer(
             val target = resolve(arg)
             val node = try {
                 repo.stat(target)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP MLST 查询失败：$target → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node == null) {
                 reply(550, "路径不存在")
@@ -570,8 +577,10 @@ class FtpServer(
             val target = resolve(arg)
             val node = try {
                 repo.stat(target)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP LIST 查询失败：$target → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node == null) {
                 reply(550, "路径不存在")
@@ -628,8 +637,10 @@ class FtpServer(
             val path = resolve(arg)
             val node = try {
                 repo.stat(path)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP SIZE 查询失败：$path → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node == null || node.isDirectory) {
                 reply(550, "无法获取大小")
@@ -642,8 +653,10 @@ class FtpServer(
             val path = resolve(arg)
             val node = try {
                 repo.stat(path)
-            } catch (e: Exception) {
-                null
+            } catch (e: IOException) {
+                LogBus.warn("FTP MDTM 查询失败：$path → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
             }
             if (node == null) {
                 reply(550, "文件不存在")
@@ -770,8 +783,13 @@ class FtpServer(
             try {
                 repo.delete(path)
                 reply(250, "已删除")
-            } catch (e: Exception) {
-                reply(550, "删除失败：${e.message}")
+            } catch (e: FileNotFoundException) {
+                reply(550, "文件不存在")
+            } catch (e: IOException) {
+                // 区分"不存在"与"后端故障"：后端故障用 426 让客户端可重试，
+                // 旧实现一律 550 会让同步/备份客户端当作文件不存在
+                LogBus.warn("FTP 删除失败：$path → ${e.message}")
+                reply(426, "删除失败（可重试）：${e.message}")
             }
         }
 
@@ -780,8 +798,14 @@ class FtpServer(
             try {
                 repo.createDirectory(path)
                 reply(257, "\"$path\" 已创建")
-            } catch (e: Exception) {
-                reply(550, "创建失败：${e.message}")
+            } catch (e: IOException) {
+                val msg = e.message.orEmpty()
+                if (msg.startsWith("已存在同名文件")) {
+                    reply(550, "创建失败：$msg")
+                } else {
+                    LogBus.warn("FTP 创建目录失败：$path → $msg")
+                    reply(426, "创建失败（可重试）：$msg")
+                }
             }
         }
 
@@ -794,8 +818,11 @@ class FtpServer(
             try {
                 repo.delete(path)
                 reply(250, "目录已删除")
-            } catch (e: Exception) {
-                reply(550, "删除失败：${e.message}")
+            } catch (e: FileNotFoundException) {
+                reply(550, "目录不存在")
+            } catch (e: IOException) {
+                LogBus.warn("FTP 删除目录失败：$path → ${e.message}")
+                reply(426, "删除失败（可重试）：${e.message}")
             }
         }
 
@@ -810,8 +837,16 @@ class FtpServer(
                 repo.move(from, to)
                 renameFrom = null
                 reply(250, "重命名完成")
-            } catch (e: Exception) {
-                reply(550, "重命名失败：${e.message}")
+            } catch (e: FileNotFoundException) {
+                reply(550, "重命名失败：源不存在")
+            } catch (e: IOException) {
+                val msg = e.message.orEmpty()
+                if (msg.startsWith("目标已存在") || msg.startsWith("源不存在")) {
+                    reply(550, "重命名失败：$msg")
+                } else {
+                    LogBus.warn("FTP 重命名失败：$from -> $to → $msg")
+                    reply(426, "重命名失败（可重试）：$msg")
+                }
             }
         }
 

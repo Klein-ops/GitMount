@@ -31,8 +31,9 @@ object FileLogger {
     @Volatile
     private var logDir: File? = null
 
-    private val dayFormat = SimpleDateFormat("yyyy-MM-dd", Locale.US)
-    private val timeFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
+    // 注意：SimpleDateFormat 非线程安全。旧实现把共享的 format 实例暴露给多线程
+    // （HTTP/FTP 线程直接调用 append 时就地 format），并发下可能产出乱序/错误时间，
+    // 甚至抛异常丢日志。这里不再保存共享实例，统一在各自调用点（写盘则在单线程执行器内）新建。
 
     /** 必须在 Application.onCreate 里初始化（需要 Context 定位外部私有目录） */
     fun init(context: Context) {
@@ -52,10 +53,12 @@ object FileLogger {
     /** 异步追加一行日志；文件超过上限或跨天时自动滚动 */
     fun append(level: String, message: String) {
         val dir = logDir ?: return
-        val line = "${timeFormat.format(Date())} [$level] $message"
         executor.execute {
             try {
-                val today = dayFormat.format(Date())
+                // 时间格式化与写盘都在单线程执行器内完成，避免多线程共享 SimpleDateFormat
+                val now = Date()
+                val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(now)} [$level] $message"
+                val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
                 val file = File(dir, "$FILE_PREFIX$today.log")
                 if (file.length() > MAX_FILE_BYTES) {
                     rotate(file, today)
@@ -77,10 +80,11 @@ object FileLogger {
     /** 删除超过保留天数的旧日志 */
     private fun cleanupOldLogs(dir: File) {
         val cutoff = System.currentTimeMillis() - KEEP_DAYS * 24L * 3600_000L
+        val fmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
         dir.listFiles { f -> f.isFile && f.name.startsWith(FILE_PREFIX) }?.forEach { f ->
             try {
                 val dateStr = f.name.removePrefix(FILE_PREFIX).substringBefore('.')
-                val ts = dayFormat.parse(dateStr)?.time ?: 0L
+                val ts = fmt.parse(dateStr)?.time ?: 0L
                 if (ts < cutoff) f.delete()
             } catch (_: Exception) {
             }
@@ -93,7 +97,7 @@ object FileLogger {
      */
     fun shareableLogFile(): File? {
         val dir = logDir ?: return null
-        val today = File(dir, "$FILE_PREFIX${dayFormat.format(Date())}.log")
+        val today = File(dir, "$FILE_PREFIX${SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())}.log")
         if (today.exists() && today.length() > 0) return today
         // 今天还没有日志（例如刚开机未触发过），退回最近一天
         return dir.listFiles { f -> f.isFile && f.name.startsWith(FILE_PREFIX) }
