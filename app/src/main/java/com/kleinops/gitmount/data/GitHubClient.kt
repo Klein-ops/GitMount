@@ -20,10 +20,11 @@ class GitHubApiException(val code: Int, detail: String) : IOException(detail)
 class FileTooLargeException(val limit: Long) :
     IOException("文件超过 ${limit / 1000 / 1000}MB 上限，GitHub Contents API 不支持（本地拦截）")
 
-/** 文件元信息（sha 用于更新/删除时的并发控制） */
+/** 文件元信息（sha 用于更新/删除时的并发控制；commitSha 为写入后产生的新提交，用于本地快照乐观更新） */
 data class FileMeta(
     val sha: String,
     val size: Long,
+    val commitSha: String = "",
 )
 
 /** 仓库概要（用于“选择已有仓库”界面） */
@@ -381,6 +382,40 @@ class GitHubClient(private val token: String) {
     }
 
     /**
+     * 递归读取某个 tree 下的全部条目（Git Trees API）。
+     *
+     * 一次请求即可拿到整棵仓库树的稳定快照（commit 用 sha 指定，内容寻址不会读到
+     * 半更新状态），用于替代"逐个目录调 Contents API"——后者每个目录一次请求、
+     * 失败时容易被上层误判为 404，且多目录并发/轮询时请求数成倍放大。
+     *
+     * @param treeSha 根 tree 的 sha（也可传分支名，这里传 sha 更稳妥）
+     * @return 条目列表（type 已映射为 "dir"/"file"）与 GitHub 是否因仓库过大而截断
+     */
+    fun getTreeRecursive(owner: String, repo: String, treeSha: String): Pair<List<GitEntry>, Boolean> {
+        val body = execute(authRequest(url("/repos/$owner/$repo/git/trees/$treeSha?recursive=1")).get())
+        val o = JSONObject(body)
+        val arr = o.optJSONArray("tree") ?: JSONArray()
+        val truncated = o.optBoolean("truncated", false)
+        val list = ArrayList<GitEntry>(arr.length())
+        for (i in 0 until arr.length()) {
+            val e = arr.getJSONObject(i)
+            val path = e.optString("path")
+            if (path.isBlank()) continue
+            val type = if (e.optString("type") == "tree") "dir" else "file"
+            list.add(
+                GitEntry(
+                    name = path.substringAfterLast('/'),
+                    path = path,
+                    type = type,
+                    size = if (type == "dir") 0L else e.optLong("size"),
+                    sha = e.optString("sha"),
+                )
+            )
+        }
+        return list to truncated
+    }
+
+    /**
      * 读取文件内容（返回字节与 sha）。
      *
      * 注意：Contents API 对 >1MB 的文件不返回内容（encoding == "none"），
@@ -459,7 +494,8 @@ class GitHubClient(private val token: String) {
         // 顶层没有 sha（旧实现读顶层得到空字符串）。这里优先读 content，再回退顶层。
         val c = o.optJSONObject("content")
         val sha = c?.optString("sha").orEmpty().ifBlank { o.optString("sha") }
-        return FileMeta(sha, c?.optLong("size") ?: content.size.toLong())
+        val commitSha = o.optJSONObject("commit")?.optString("sha").orEmpty()
+        return FileMeta(sha, c?.optLong("size") ?: content.size.toLong(), commitSha)
     }
 
     /**
@@ -498,9 +534,11 @@ class GitHubClient(private val token: String) {
         val o = JSONObject(resp)
         // PUT 响应结构为 {content:{...,sha,size}, commit:{...}}，sha/size 在 content 内
         val c = o.optJSONObject("content")
+        val commitSha = o.optJSONObject("commit")?.optString("sha").orEmpty()
         return FileMeta(
             c?.optString("sha") ?: "",
             c?.optLong("size") ?: 0L,
+            commitSha,
         )
     }
 

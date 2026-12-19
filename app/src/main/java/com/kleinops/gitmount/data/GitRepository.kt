@@ -61,6 +61,19 @@ class GitRepository(
         private const val FILE_CACHE_MAX_BYTES = 24L * 1024 * 1024
 
         /**
+         * 整树快照的 head 检查间隔：每 10s 最多确认一次分支最新 commit（有变化才重新拉整棵树）。
+         * 外部（GitHub 网页/其他设备）改动最多延迟该时间被看到；本服务内同一仓库的写入
+         * 通过 epoch 立即失效、本实例写入通过 optimisticPut 立即可见，都不依赖这个轮询。
+         */
+        private const val SNAPSHOT_CHECK_MS = 10_000L
+
+        /** 快照刷新失败时沿用旧快照的最长时长（超过后不再容忍，必须刷新成功） */
+        private const val SNAPSHOT_STALE_MAX_MS = 180_000L
+
+        /** 快照刷新失败后的重试错峰：退避窗口内直接沿用旧快照，避免每个请求都卡在失败的网络调用上 */
+        private const val SNAPSHOT_RETRY_BACKOFF_MS = 1_500L
+
+        /**
          * 空闲回收阈值：距最后一次文件系统访问超过该时长，认为服务处于空闲，
          * 清空全部缓存把内存还给系统（下次访问自然重建）。
          */
@@ -99,6 +112,37 @@ class GitRepository(
     private val dirCache = ConcurrentHashMap<String, CacheEntry>()
     private val fileCache = ConcurrentHashMap<String, FileCacheEntry>()
 
+    /**
+     * 仓库整树快照：一次 Git Trees API 拿到该 commit 的完整文件索引。
+     * stat/list 全部走内存索引，不再逐目录请求 Contents API——既避免"某个目录请求
+     * 失败被上层误判 404"，也让同步/备份类客户端的批量 PROPFIND 快一个数量级。
+     * 写入成功后做本地乐观更新（optimisticPut），保证读到自己刚写的文件。
+     */
+    private class TreeSnapshot(
+        @Volatile var commitSha: String,
+        val nodesByPath: ConcurrentHashMap<String, VfsNode>,
+        val childrenByDir: ConcurrentHashMap<String, MutableList<VfsNode>>,
+        /**
+         * 是否经过本地乐观更新（optimisticPut）：
+         * 本地写入只改一个节点，可能漏掉同期其他设备提交的变化，因此下一次
+         * head 确认后必须重新拉一遍完整树把快照校正回来。
+         */
+        @Volatile var dirty: Boolean = false,
+    )
+
+    @Volatile
+    private var snapshot: TreeSnapshot? = null
+
+    /** 上次确认 head 的时刻（@Volatile：读写线程共享） */
+    @Volatile
+    private var snapshotCheckedAt: Long = 0L
+
+    /** 巨型仓库递归树被截断后的冷却截止时间：冷却内直接走逐目录兜底，不再重复拉整树 */
+    @Volatile
+    private var treeTruncatedUntil: Long = 0L
+
+    private val snapshotLock = Any()
+
     /** 文件缓存总字节数（写入时累加、清空时归零，用于限制内存占用） */
     private val fileCacheBytes = java.util.concurrent.atomic.AtomicLong(0)
 
@@ -131,6 +175,8 @@ class GitRepository(
             dirCache.clear()
             fileCache.clear()
             fileCacheBytes.set(0)
+            snapshot = null
+            snapshotCheckedAt = 0L
         }
     }
 
@@ -142,6 +188,8 @@ class GitRepository(
             dirCache.clear()
             fileCache.clear()
             fileCacheBytes.set(0)
+            snapshot = null
+            snapshotCheckedAt = 0L
         }
         lastActiveAt = now
     }
@@ -156,6 +204,8 @@ class GitRepository(
         dirCache.clear()
         fileCache.clear()
         fileCacheBytes.set(0)
+        snapshot = null
+        snapshotCheckedAt = 0L
     }
 
     /**
@@ -199,6 +249,8 @@ class GitRepository(
             dirCache.clear()
             fileCache.clear()
             fileCacheBytes.set(0)
+            snapshot = null
+            snapshotCheckedAt = 0L
         } else {
             dirCache.remove(normalize(path))
             evictFile(normalize(path))
@@ -225,10 +277,21 @@ class GitRepository(
         fileCacheBytes.addAndGet(bytes.size.toLong())
     }
 
-    /** 列目录（带 TTL 缓存） */
+    /** 对客户端可见的列表（隐藏 .gitkeep 占位文件） */
+    fun visibleList(path: String): List<VfsNode> =
+        list(path).filter { it.name != KEEP_FILE }
+
+    /** 列目录：有整树快照时直接读内存索引，否则退回逐目录 Contents API */
     fun list(path: String, useCache: Boolean = true): List<VfsNode> {
-        reclaimIfIdle()
         val norm = normalize(path)
+        val snap = ensureSnapshot(force = !useCache)
+        if (snap != null) return snap.childrenByDir[norm] ?: emptyList()
+        return listLegacy(norm, useCache)
+    }
+
+    /** 巨型仓库（递归树被 GitHub 截断）时的兜底：逐目录 Contents API + 短 TTL 缓存 */
+    private fun listLegacy(norm: String, useCache: Boolean): List<VfsNode> {
+        reclaimIfIdle()
         val now = System.currentTimeMillis()
         if (useCache) {
             dirCache[norm]?.let { if (now - it.at < CACHE_TTL_MS) return it.nodes }
@@ -253,47 +316,208 @@ class GitRepository(
         return nodes
     }
 
-    /** 对客户端可见的列表（隐藏 .gitkeep 占位文件） */
-    fun visibleList(path: String): List<VfsNode> =
-        list(path).filter { it.name != KEEP_FILE }
-
-    /** 查询节点；不存在返回 null */
+    /**
+     * 查询节点；不存在返回 null。
+     *
+     * 关键语义：GitHub/网络等后端错误会以异常抛出（上层映射为 503 可重试），
+     * 不再被吞成 null——旧实现把任何 IOException 都当作"不存在"，上层就会回 404，
+     * 同步/备份客户端看到 404 会认为文件被删或不存在，从而重建/放弃备份。
+     */
     fun stat(path: String, useCache: Boolean = true): VfsNode? {
         val norm = normalize(path)
         if (norm == "/") return VfsNode("/", "/", true, 0, "")
+        val snap = ensureSnapshot(force = !useCache)
+        if (snap != null) return snap.nodesByPath[norm]
+        return statLegacy(norm)
+    }
+
+    /** 巨型仓库兜底：按父目录列表判定节点存在性（缓存命中否则强制刷新一次） */
+    private fun statLegacy(norm: String): VfsNode? {
         val parent = parentOf(norm)
         val name = nameOf(norm)
-        // 先查父目录列表，命中即可判定类型，避免多余请求。
-        // 父路径若是文件（而非目录），list 会抛异常，这里按“路径不存在”处理。
-        val siblings = try {
-            list(parent, useCache)
-        } catch (e: IOException) {
-            return null
+        val cachedEntry = dirCache[parent]?.takeIf { System.currentTimeMillis() - it.at < CACHE_TTL_MS }
+        if (cachedEntry != null) {
+            cachedEntry.nodes.firstOrNull { it.name == name }?.let { return it }
+            val fresh = listLegacy(parent, useCache = false)
+            return fresh.firstOrNull { it.name == name }
         }
-        siblings.firstOrNull { it.name == name }?.let { return it }
-        // 目录列表可能还是旧缓存（外部客户端/另一台设备刚改过仓库）。GitHub 配额充足，
-        // 这里强制刷新一次父目录再判定——宁可多一次 API 调用，也不要把已存在的文件误报 404，
-        // 也不能把刚被外部删除的文件继续当作存在。
-        if (useCache) {
-            val fresh = try {
-                list(parent, useCache = false)
-            } catch (e: IOException) {
-                return null
-            }
-            fresh.firstOrNull { it.name == name }?.let { return it }
-        }
-        return null
+        val nodes = listLegacy(parent, useCache = false)
+        return nodes.firstOrNull { it.name == name }
     }
 
     fun exists(path: String): Boolean = stat(path) != null
 
     fun isDirectory(path: String): Boolean = stat(path)?.isDirectory == true
 
-    /** 读取文件字节（带内容缓存：sha 是内容哈希，命中即内容一致，安全） */
+    /**
+     * 确保拿到一份仓库快照。
+     *
+     * 流程：每 [SNAPSHOT_CHECK_MS] 最多一次 head 检查（1 次 API）；head 未变直接复用
+     * 快照（0 次额外请求）；head 变了（外部改动/其他实例写入）才重新拉整棵树（1 次 API）。
+     * 网络抖动/限流导致刷新失败时，在 [SNAPSHOT_STALE_MAX_MS] 内沿用上一次成功快照
+     * 并在 [SNAPSHOT_RETRY_BACKOFF_MS] 后再试——读请求绝不因为一次刷新失败就变成 404/503。
+     *
+     * @return null 表示仓库过大、递归树被 GitHub 截断，调用方需退回逐目录模式
+     */
+    private fun ensureSnapshot(force: Boolean = false): TreeSnapshot? {
+        reclaimIfIdle()
+        val now = System.currentTimeMillis()
+        if (treeTruncatedUntil > now) return null
+        val cur = snapshot
+        if (!force && cur != null && now - snapshotCheckedAt < SNAPSHOT_CHECK_MS) return cur
+        synchronized(snapshotLock) {
+            val old = snapshot
+            val lockNow = System.currentTimeMillis()
+            if (!force && old != null && lockNow - snapshotCheckedAt < SNAPSHOT_CHECK_MS) return old
+            // 1) 确认分支最新 commit
+            val head: Pair<String, String> = try {
+                client.getHeadTree(owner, repo, branch)
+            } catch (e: GitHubApiException) {
+                // 空仓库 / 分支尚无内容时 GitHub 返回 404 或 409，按空仓库处理
+                if (e.code == 404 || e.code == 409) {
+                    val empty = TreeSnapshot(
+                        "",
+                        ConcurrentHashMap<String, VfsNode>(),
+                        ConcurrentHashMap<String, MutableList<VfsNode>>(),
+                    )
+                    snapshot = empty
+                    snapshotCheckedAt = lockNow
+                    return empty
+                }
+                return fallbackOrThrow(e, old, lockNow)
+            } catch (e: IOException) {
+                return fallbackOrThrow(e, old, lockNow)
+            }
+            val commitSha = head.first
+            val treeSha = head.second
+            if (old != null && old.commitSha == commitSha && !old.dirty) {
+                snapshotCheckedAt = lockNow
+                return old
+            }
+            // 快照被本地乐观更新过（dirty）或 head 变了 → 重新拉整棵树校正
+            // 2) commit 变了 → 拉整棵树（sha 内容寻址，不会读到半更新状态）
+            val tree: Pair<List<GitEntry>, Boolean> = try {
+                client.getTreeRecursive(owner, repo, treeSha)
+            } catch (e: IOException) {
+                return fallbackOrThrow(e, old, lockNow)
+            }
+            snapshotCheckedAt = System.currentTimeMillis()
+            if (tree.second) {
+                LogBus.warn("仓库文件树过大被 GitHub 截断，退回逐目录读取模式")
+                snapshot = null
+                treeTruncatedUntil = System.currentTimeMillis() + SNAPSHOT_CHECK_MS
+                return null
+            }
+            val built = buildSnapshot(commitSha, tree.first)
+            snapshot = built
+            return built
+        }
+    }
+
+    /** 快照刷新失败：容忍期内沿用旧快照并错开重试，超时则抛给上层（映射为 503 可重试） */
+    private fun fallbackOrThrow(e: IOException, old: TreeSnapshot?, now: Long): TreeSnapshot {
+        if (old != null && now - snapshotCheckedAt < SNAPSHOT_STALE_MAX_MS) {
+            LogBus.warn("刷新仓库快照失败，暂用上次快照：${e.message}")
+            // 错开重试：退避窗口内不再重复失败的请求
+            snapshotCheckedAt = now - SNAPSHOT_CHECK_MS + SNAPSHOT_RETRY_BACKOFF_MS
+            return old
+        }
+        throw e
+    }
+
+    /** 用 Git Trees API 的扁平条目构建路径索引与父子关系 */
+    private fun buildSnapshot(commitSha: String, entries: List<GitEntry>): TreeSnapshot {
+        val byPath = ConcurrentHashMap<String, VfsNode>()
+        val children = ConcurrentHashMap<String, MutableList<VfsNode>>()
+        children["/"] = ArrayList()
+
+        // 目录节点一般已出现在 tree 条目里，但某些实现可能省略中间目录，这里按需补建
+        fun ensureDir(internalPath: String) {
+            if (internalPath == "/" || byPath.containsKey(internalPath)) return
+            val parent = parentOf(internalPath)
+            ensureDir(parent)
+            val node = VfsNode(nameOf(internalPath), internalPath, true, 0, "")
+            byPath[internalPath] = node
+            children.getOrPut(parent) { ArrayList() }.add(node)
+        }
+
+        for (e in entries) {
+            val raw = e.path.trim('/')
+            if (raw.isEmpty()) continue
+            val internal = "/$raw"
+            val parent = parentOf(internal)
+            ensureDir(parent)
+            val isDir = e.type == "dir"
+            val node = VfsNode(nameOf(internal), internal, isDir, if (isDir) 0L else e.size, e.sha)
+            val prev = byPath.put(internal, node)
+            val siblings = children.getOrPut(parent) { ArrayList() }
+            if (prev != null) {
+                val idx = siblings.indexOfFirst { it.path == internal }
+                if (idx >= 0) siblings[idx] = node else siblings.add(node)
+            } else {
+                siblings.add(node)
+            }
+            if (isDir) children.getOrPut(internal) { ArrayList() }
+        }
+        return TreeSnapshot(commitSha, byPath, children)
+    }
+
+    /**
+     * 写入成功后的本地乐观更新：把新文件节点直接合并进当前快照，
+     * 并把快照的 commitSha 设为本次写入产生的新提交。
+     * 这样"上传完立刻 PROPFIND/GET"能立即看到文件，不必等下一次 head 检查或 GitHub 列表刷新。
+     */
+    private fun optimisticPut(norm: String, size: Long, sha: String, commitSha: String) {
+        val snap = snapshot ?: return
+        if (commitSha.isBlank()) return
+        val parent = parentOf(norm)
+        // 补齐祖先目录节点
+        var cur = parent
+        while (cur != "/" && !snap.nodesByPath.containsKey(cur)) {
+            val dirNode = VfsNode(nameOf(cur), cur, true, 0, "")
+            snap.nodesByPath[cur] = dirNode
+            val upParent = parentOf(cur)
+            val upList = snap.childrenByDir[upParent]?.let { ArrayList(it) } ?: ArrayList<VfsNode>()
+            if (upList.none { it.path == cur }) upList.add(dirNode)
+            snap.childrenByDir[upParent] = upList
+            cur = upParent
+        }
+        val node = VfsNode(nameOf(norm), norm, false, size, sha)
+        snap.nodesByPath[norm] = node
+        val siblings = snap.childrenByDir[parent]?.let { ArrayList(it) } ?: ArrayList<VfsNode>()
+        siblings.removeAll { it.path == norm }
+        siblings.add(node)
+        snap.childrenByDir[parent] = siblings
+        snap.commitSha = commitSha
+        // 标记 dirty：下一个 head 检查周期会重拉整树，补齐乐观更新可能漏掉的
+        // 同期外部提交（本地读立刻可见 + TTL 到期后自动校正）
+        snap.dirty = true
+        snapshotCheckedAt = System.currentTimeMillis()
+    }
+
+    /** 把快照里的节点内容读出来（sha 是内容哈希：缓存 sha 相同即内容一致，可长期复用） */
+    private fun readNodeBytes(norm: String, node: VfsNode): ByteArray {
+        if (node.isDirectory) throw IOException("不能读取目录")
+        // 空文件（如 .gitkeep、空的配置/收藏文件）无需请求 GitHub
+        if (node.size == 0L && node.sha.isNotBlank()) return ByteArray(0)
+        val cached = fileCache[norm]
+        if (cached != null && cached.sha == node.sha) return cached.bytes
+        val bytes = client.getBlobBytes(owner, repo, node.sha)
+        putFileCache(norm, node.sha, bytes)
+        return bytes
+    }
+
+    /** 读取文件字节 */
     fun read(path: String): ByteArray {
         reclaimIfIdle()
         val norm = normalize(path)
         if (norm == "/") throw IOException("不能读取目录")
+        val snap = ensureSnapshot()
+        if (snap != null) {
+            val node = snap.nodesByPath[norm] ?: throw FileNotFoundException("文件不存在：$norm")
+            return readNodeBytes(norm, node)
+        }
+        // 巨型仓库兜底：Contents API 按路径读取
         return try {
             val cached = fileCache[norm]
             if (cached != null && System.currentTimeMillis() - cached.at < FILE_CACHE_TTL_MS) {
@@ -312,6 +536,11 @@ class GitRepository(
         reclaimIfIdle()
         val norm = normalize(path)
         if (norm == "/") throw IOException("不能读取目录")
+        val snap = ensureSnapshot()
+        if (snap != null) {
+            val node = snap.nodesByPath[norm] ?: throw FileNotFoundException("文件不存在：$norm")
+            return readNodeBytes(norm, node) to FileMeta(node.sha, node.size)
+        }
         val cached = fileCache[norm]
         if (cached != null && System.currentTimeMillis() - cached.at < FILE_CACHE_TTL_MS) {
             return cached.bytes to FileMeta(cached.sha, cached.bytes.size.toLong())
@@ -361,6 +590,7 @@ class GitRepository(
             }
             invalidate(parentOf(norm))
             invalidate(norm)
+            optimisticPut(norm, data.size.toLong(), meta.sha, meta.commitSha)
             VfsNode(nameOf(norm), norm, false, data.size.toLong(), meta.sha)
         } finally {
             writeLock.unlock()
@@ -400,6 +630,7 @@ class GitRepository(
             )
             invalidate(parentOf(norm))
             invalidate(norm)
+            optimisticPut(norm, meta.size, meta.sha, meta.commitSha)
             VfsNode(nameOf(norm), norm, false, meta.size, meta.sha)
         } finally {
             writeLock.unlock()
@@ -417,14 +648,19 @@ class GitRepository(
         ensureParentDirs(norm)
         val keepPath = toGitPath(norm) + "/" + KEEP_FILE
         val existing = client.getFileMeta(owner, repo, keepPath, branch)
+        var keepSha = existing?.sha.orEmpty()
+        var keepCommit = ""
         if (existing == null) {
-            client.putFile(
+            val meta = client.putFile(
                 owner, repo, keepPath, ByteArray(0),
                 null, "创建目录 ${nameOf(norm)}", branch
             )
+            keepSha = meta.sha
+            keepCommit = meta.commitSha
         }
         invalidate(parentOf(norm))
         invalidate(norm)
+        optimisticPut("$norm/$KEEP_FILE", 0L, keepSha, keepCommit)
     }
 
     /**
@@ -441,7 +677,8 @@ class GitRepository(
         ensureParentDirs(parent)
         val keepPath = toGitPath(parent) + "/" + KEEP_FILE
         if (client.getFileMeta(owner, repo, keepPath, branch) == null) {
-            client.putFile(owner, repo, keepPath, ByteArray(0), null, "创建目录 ${nameOf(parent)}", branch)
+            val meta = client.putFile(owner, repo, keepPath, ByteArray(0), null, "创建目录 ${nameOf(parent)}", branch)
+            optimisticPut("$parent/$KEEP_FILE", 0L, meta.sha, meta.commitSha)
         }
         invalidate(parentOf(parent))
         invalidate(parent)
@@ -467,14 +704,23 @@ class GitRepository(
                 deleteFileWithRetry(norm, node)
                 invalidate(parentOf(norm))
                 invalidate(norm)
+                clearSnapshot()
                 return
             }
             deleteDirectoryRecursive(norm)
             invalidate(parentOf(norm))
             invalidate(norm)
+            clearSnapshot()
         } finally {
             writeLock.unlock()
         }
+    }
+
+    /** 丢弃整树快照，下一次读取重新从 GitHub 拉取（删除后无法本地乐观更新时使用） */
+    private fun clearSnapshot() {
+        snapshot = null
+        snapshotCheckedAt = 0L
+        treeTruncatedUntil = 0L
     }
 
     /**
@@ -519,8 +765,9 @@ class GitRepository(
     }
 
     private fun deleteDirectoryRecursive(normDir: String) {
+        // 用同一份快照列出子项：删除期间不必每层都重新拉树（list 默认 useCache）
         // list() 不含 .gitkeep 隐藏逻辑，占位文件也会被一并删掉，符合预期
-        val children = list(normDir, useCache = false)
+        val children = list(normDir)
         for (child in children) {
             if (child.isDirectory) {
                 deleteDirectoryRecursive(child.path)

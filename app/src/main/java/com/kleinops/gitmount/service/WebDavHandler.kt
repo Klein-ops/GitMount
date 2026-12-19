@@ -7,6 +7,8 @@ import com.kleinops.gitmount.data.GitRepository
 import com.kleinops.gitmount.data.VfsNode
 import com.kleinops.gitmount.service.LogBus
 import com.kleinops.gitmount.service.http.HttpExchange
+import java.io.FileNotFoundException
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import java.util.UUID
 
@@ -44,18 +46,28 @@ class WebDavHandler(
         // 8 分钟空闲回收误杀，也避免回收后新建 repo 实例与进行中的写入并发冲突。
         MountPointManager.beginOp(mountPointId)
         try {
-            when (exchange.method) {
-                "OPTIONS" -> handleOptions(exchange)
-                "PROPFIND" -> handlePropfind(exchange)
-                "GET", "HEAD" -> handleGet(exchange)
-                "PUT" -> handlePut(exchange)
-                "DELETE" -> handleDelete(exchange)
-                "MKCOL" -> handleMkcol(exchange)
-                "MOVE" -> handleMove(exchange)
-                "COPY" -> handleCopy(exchange)
-                "LOCK" -> handleLock(exchange)
-                "UNLOCK" -> handleUnlock(exchange)
-                else -> exchange.respond(405)
+            try {
+                when (exchange.method) {
+                    "OPTIONS" -> handleOptions(exchange)
+                    "PROPFIND" -> handlePropfind(exchange)
+                    "GET", "HEAD" -> handleGet(exchange)
+                    "PUT" -> handlePut(exchange)
+                    "DELETE" -> handleDelete(exchange)
+                    "MKCOL" -> handleMkcol(exchange)
+                    "MOVE" -> handleMove(exchange)
+                    "COPY" -> handleCopy(exchange)
+                    "LOCK" -> handleLock(exchange)
+                    "UNLOCK" -> handleUnlock(exchange)
+                    else -> exchange.respond(405)
+                }
+            } catch (e: FileNotFoundException) {
+                exchange.respond(404)
+            } catch (e: GitHubApiException) {
+                // GitHub 明确 404 才是"不存在"；其余（5xx/限流/403）回 503 可重试，
+                // 绝不能让同步/备份客户端把后端故障误当成文件不存在/被删除
+                if (e.code == 404) exchange.respond(404) else respondBackendFailure(exchange, e)
+            } catch (e: IOException) {
+                respondBackendFailure(exchange, e)
             }
 
             // 低频摘要日志：只记录写操作与异常响应，读操作（OPTIONS/PROPFIND/GET/HEAD/LOCK/UNLOCK）
@@ -69,6 +81,17 @@ class WebDavHandler(
         } finally {
             MountPointManager.endOp(mountPointId)
         }
+    }
+
+    companion object {
+        /** Depth: infinity 展开的最大条目数，防止超大仓库把 207 响应撑爆内存 */
+        private const val MAX_PROPFIND_ENTRIES = 5000
+    }
+
+    /** 后端（GitHub/网络）失败：回 503 让客户端重试，并记录原因（旧实现会变成 404/500 误导客户端） */
+    private fun respondBackendFailure(exchange: HttpExchange, e: Exception) {
+        LogBus.warn("WebDAV ${exchange.method} ${exchange.path} 后端失败（可重试）：${e.javaClass.simpleName}: ${e.message}")
+        exchange.respond(503, body = (e.message ?: "GitHub 暂时不可用，请稍后重试").toByteArray(StandardCharsets.UTF_8))
     }
 
     // ---------- 认证 ----------
@@ -136,12 +159,8 @@ class WebDavHandler(
     // ---------- PROPFIND ----------
 
     private fun handlePropfind(exchange: HttpExchange) {
-        val depth = exchange.header("depth") ?: "1"
-        if (depth.equals("infinity", true)) {
-            // 有限实现：拒绝无限深度（大多数客户端只发 0/1）
-            exchange.respond(403)
-            return
-        }
+        val depthHeader = exchange.header("depth") ?: "1"
+        val depthInfinity = depthHeader.equals("infinity", true)
         val path = repo.normalize(exchange.path)
         val node = repo.stat(path)
         if (node == null) {
@@ -149,16 +168,23 @@ class WebDavHandler(
             return
         }
 
+        val nodesToReport = mutableListOf<Pair<String, VfsNode>>()
+        if (depthInfinity) {
+            // 整树快照在手，Depth: infinity 也能直接递归展开；限制条目数防止超大仓库把响应撑爆
+            if (!collectRecursive(path, node, nodesToReport, MAX_PROPFIND_ENTRIES)) {
+                exchange.respond(403, body = "目录层级/条目过多，请改用 Depth: 1".toByteArray(StandardCharsets.UTF_8))
+                return
+            }
+        } else {
+            nodesToReport.add(path to node)
+            if (depthHeader != "0" && node.isDirectory) {
+                repo.visibleList(path).forEach { nodesToReport.add(it.path to it) }
+            }
+        }
+
         val sb = StringBuilder()
         sb.append("<?xml version=\"1.0\" encoding=\"utf-8\"?>")
         sb.append("<D:multistatus xmlns:D=\"DAV:\">")
-
-        val nodesToReport = mutableListOf<Pair<String, VfsNode>>()
-        nodesToReport.add(path to node)
-        if (depth != "0" && node.isDirectory) {
-            repo.visibleList(path).forEach { nodesToReport.add(it.path to it) }
-        }
-
         for ((p, n) in nodesToReport) {
             appendPropfindResponse(sb, p, n)
         }
@@ -169,6 +195,23 @@ class WebDavHandler(
             contentType = "application/xml; charset=utf-8",
             body = sb.toString().toByteArray(StandardCharsets.UTF_8),
         )
+    }
+
+    /** Depth: infinity 的递归展开；超过上限返回 false（调用方回 403） */
+    private fun collectRecursive(
+        path: String,
+        node: VfsNode,
+        out: MutableList<Pair<String, VfsNode>>,
+        limit: Int,
+    ): Boolean {
+        if (out.size >= limit) return false
+        out.add(path to node)
+        if (node.isDirectory) {
+            for (c in repo.visibleList(path)) {
+                if (!collectRecursive(c.path, c, out, limit)) return false
+            }
+        }
+        return true
     }
 
     private fun appendPropfindResponse(sb: StringBuilder, path: String, node: VfsNode) {
@@ -209,7 +252,14 @@ class WebDavHandler(
             if (exchange.method == "HEAD") {
                 exchange.respond(200, contentType = "httpd/unix-directory")
             } else {
-                exchange.respond(404)
+                // GET 目录回 200 + 简单索引页：回 404 会让客户端（含浏览器/探测脚本）
+                // 误以为路径不存在，进而触发重建目录等破坏性操作。
+                val children = repo.visibleList(path)
+                exchange.respond(
+                    200,
+                    contentType = "text/html; charset=utf-8",
+                    body = buildDirectoryHtml(path, children).toByteArray(StandardCharsets.UTF_8),
+                )
             }
             return
         }
@@ -227,12 +277,8 @@ class WebDavHandler(
             )
             return
         }
-        val bytes = try {
-            repo.read(path)
-        } catch (e: Exception) {
-            exchange.respond(500, body = e.message?.toByteArray() ?: ByteArray(0))
-            return
-        }
+        // 读失败交给顶层统一映射：FileNotFound→404、GitHub/网络错误→503（可重试）
+        val bytes = repo.read(path)
         exchange.respond(
             200,
             contentType = mimeType(node.name),
@@ -242,6 +288,23 @@ class WebDavHandler(
                 "ETag" to "\"${node.sha}\"",
             ),
         )
+    }
+
+    /** 目录 GET 的极简 HTML 索引（供浏览器/探测请求使用，不参与同步逻辑） */
+    private fun buildDirectoryHtml(path: String, children: List<VfsNode>): String {
+        val title = xmlEncode(path)
+        val base = if (path == "/") "/" else "$path/"
+        val sb = StringBuilder()
+        sb.append("<!doctype html><html><head><meta charset=\"utf-8\"><title>GitMount ")
+            .append(title).append("</title></head><body><h3>").append(title).append("</h3><ul>")
+        for (c in children) {
+            val href = base + urlEncodeSegment(c.name) + if (c.isDirectory) "/" else ""
+            sb.append("<li><a href=\"").append(href).append("\">")
+                .append(xmlEncode(c.name)).append(if (c.isDirectory) "/" else "")
+                .append("</a></li>")
+        }
+        sb.append("</ul></body></html>")
+        return sb.toString()
     }
 
     // ---------- PUT ----------
@@ -302,12 +365,10 @@ class WebDavHandler(
             exchange.respond(403)
             return
         }
-        try {
-            repo.delete(path)
-            exchange.respond(204)
-        } catch (e: Exception) {
-            exchange.respond(404, body = e.message?.toByteArray() ?: ByteArray(0))
-        }
+        // 不存在抛 FileNotFoundException → 顶层映射 404；
+        // 后端故障 → 503（旧实现把所有异常都回 404，客户端会误认为删除成功/文件不存在）
+        repo.delete(path)
+        exchange.respond(204)
     }
 
     // ---------- MKCOL ----------
@@ -322,8 +383,14 @@ class WebDavHandler(
         try {
             repo.createDirectory(path)
             exchange.respond(201)
-        } catch (e: Exception) {
-            exchange.respond(405, body = e.message?.toByteArray() ?: ByteArray(0))
+        } catch (e: IOException) {
+            // 同名文件已存在属客户端错误（405）；其余（GitHub/网络）交给顶层→503 可重试
+            val msg = e.message.orEmpty()
+            if (msg.startsWith("已存在同名文件")) {
+                exchange.respond(405, body = msg.toByteArray(StandardCharsets.UTF_8))
+            } else {
+                throw e
+            }
         }
     }
 
@@ -342,8 +409,13 @@ class WebDavHandler(
         try {
             repo.move(repo.normalize(exchange.path), destPath)
             exchange.respond(201)
-        } catch (e: Exception) {
-            exchange.respond(409, body = e.message?.toByteArray() ?: ByteArray(0))
+        } catch (e: IOException) {
+            val msg = e.message.orEmpty()
+            if (msg.startsWith("目标已存在") || msg.startsWith("源不存在") || msg.startsWith("不能")) {
+                exchange.respond(409, body = msg.toByteArray(StandardCharsets.UTF_8))
+            } else {
+                throw e
+            }
         }
     }
 
@@ -360,8 +432,13 @@ class WebDavHandler(
         try {
             repo.copy(repo.normalize(exchange.path), destPath)
             exchange.respond(201)
-        } catch (e: Exception) {
-            exchange.respond(409, body = e.message?.toByteArray() ?: ByteArray(0))
+        } catch (e: IOException) {
+            val msg = e.message.orEmpty()
+            if (msg.startsWith("目标已存在") || msg.startsWith("源不存在") || msg.startsWith("不能") || msg.startsWith("源和")) {
+                exchange.respond(409, body = msg.toByteArray(StandardCharsets.UTF_8))
+            } else {
+                throw e
+            }
         }
     }
 
