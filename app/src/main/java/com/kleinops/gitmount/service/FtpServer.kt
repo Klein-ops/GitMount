@@ -496,6 +496,29 @@ class FtpServer(
             passiveServer = null
         }
 
+        /**
+         * 包装数据连接输入流：把 SocketTimeoutException 转成普通 IOException。
+         *
+         * 传给 StreamingBase64RequestBody 时，旧行为把超时当作"客户端发完但在等 226"而静默
+         * 结束传输——结果是一旦网络卡住（而非真的发完），半截文件会被提交到 GitHub 并且
+         * 还回 226 上传完成（骗客户端）。现在超时会作为失败抛上去：请求中止、不会产生
+         * 残缺提交，客户端收到 426 可重试/续传。
+         */
+        private fun wrapDataStream(raw: java.io.InputStream): java.io.InputStream =
+            object : java.io.FilterInputStream(raw) {
+                override fun read(): Int = try {
+                    super.read()
+                } catch (e: java.net.SocketTimeoutException) {
+                    throw IOException("数据连接空闲超时（传输中断）", e)
+                }
+
+                override fun read(b: ByteArray, off: Int, len: Int): Int = try {
+                    super.read(b, off, len)
+                } catch (e: java.net.SocketTimeoutException) {
+                    throw IOException("数据连接空闲超时（传输中断）", e)
+                }
+            }
+
         // ---------- 目录与文件 ----------
 
         /** MLSD/MLST 的 facts 串（RFC 3659） */
@@ -712,7 +735,7 @@ class FtpServer(
                     LogBus.info("FTP APPE 合并流上传 → $path（旧 ${oldBytes.size}B + 新数据）")
                     val seq = java.io.SequenceInputStream(
                         java.io.ByteArrayInputStream(oldBytes),
-                        dataSocket.getInputStream(),
+                        wrapDataStream(dataSocket.getInputStream()),
                     )
                     val node = repo.writeStream(path, seq)
                     LogBus.info("FTP 上传已写入 GitHub：$path（${node.size} 字节）")
@@ -726,7 +749,7 @@ class FtpServer(
                     LogBus.info("FTP REST 续传上传 → $path（保留前缀 ${keep}B + 新数据）")
                     val seq = java.io.SequenceInputStream(
                         java.io.ByteArrayInputStream(oldBytes.copyOfRange(0, keep)),
-                        dataSocket.getInputStream(),
+                        wrapDataStream(dataSocket.getInputStream()),
                     )
                     val node = repo.writeStream(path, seq)
                     LogBus.info("FTP 上传已写入 GitHub：$path（${node.size} 字节）")
@@ -738,7 +761,7 @@ class FtpServer(
                     // （chunked），FTP 客户端的进度被 GitHub 公网真实上传速度拖住，
                     // 不再出现“客户端 100% 但 GitHub 才开始传”的假完成。
                     LogBus.info("FTP 流式上传开始 → $path")
-                    val node = repo.writeStream(path, dataSocket.getInputStream())
+                    val node = repo.writeStream(path, wrapDataStream(dataSocket.getInputStream()))
                     LogBus.info("FTP 上传已写入 GitHub：$path（${node.size} 字节）")
                     dataSocket.close()
                     ServerController.addTraffic(node.size, 0)

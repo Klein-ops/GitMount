@@ -642,10 +642,10 @@ private class Base64RequestBody(
  * 注意：InputStream.read() 不保证一次填满，必须用 fill 循环凑满一整块
  * 再编码，否则块边界被打碎会导致解码错误（文件损坏）。
  *
- * 结束判定：input.read() 返回 -1（客户端关闭数据连接）或抛
- * SocketTimeoutException（客户端发完但未关闭，在等 226，
- * 对应 FtpServer 的 DATA_IDLE_TIMEOUT_MS 语义）均视为数据已收完，
- * 把残余字节编码后写 tail 收尾请求。
+ * 结束判定：input.read() 返回 -1（客户端关闭数据连接）视为数据已收完，
+ * 把残余字节编码后写 tail 收尾请求。FtpServer 已把数据连接的
+ * SocketTimeoutException 包装成普通 IOException（空闲超时 = 传输失败，
+ * 不能当完成），所以超时不会静默截断、也不会提交残缺文件。
  */
 private class StreamingBase64RequestBody(
     private val payload: JSONObject,

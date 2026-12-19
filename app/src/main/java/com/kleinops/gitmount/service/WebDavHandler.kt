@@ -73,9 +73,13 @@ class WebDavHandler(
             // 低频摘要日志：只记录写操作与异常响应，读操作（OPTIONS/PROPFIND/GET/HEAD/LOCK/UNLOCK）
             // 完全静默——文件管理器的 PROPFIND 会高频轮询目录，全记会把日志刷爆。
             val status = exchange.status
-            if (status >= 400) {
+            // 读请求的 404 是正常协议对话：WebDAV 客户端（如 Via 的 WebDAV 备份）上传前会先
+            // GET/HEAD/PROPFIND 探测锁文件和目标文件是否存在，不存在就该回 404，随后再 PUT。
+            // 这类探测不是错误，不能记成 WARN，否则主界面"运行日志"里全是 404，看起来像故障。
+            val probeNotFound = status == 404 && exchange.method in setOf("GET", "HEAD", "PROPFIND")
+            if (status >= 400 && !probeNotFound) {
                 LogBus.warn("WebDAV ${exchange.method} ${exchange.path} → $status")
-            } else if (exchange.method in setOf("PUT", "DELETE", "MKCOL", "MOVE", "COPY")) {
+            } else if (status < 400 && exchange.method in setOf("PUT", "DELETE", "MKCOL", "MOVE", "COPY")) {
                 LogBus.info("WebDAV ${exchange.method} ${exchange.path} → $status")
             }
         } finally {
@@ -317,6 +321,13 @@ class WebDavHandler(
             exchange.respond(409)
             return
         }
+        val hasLength = exchange.header("content-length") != null
+        if (!hasLength && !exchange.chunked) {
+            // 既没有 Content-Length 也没有 chunked：请求体长度未知，无法判断上传是否完整。
+            // 旧实现会当作空 body 写一个 0 字节文件并回 201（骗客户端说完成）。
+            exchange.respond(411)
+            return
+        }
         val contentLength = exchange.header("content-length")?.toLongOrNull() ?: 0L
         if (contentLength > GitRepository.MAX_FILE_SIZE) {
             exchange.respond(413)
@@ -331,6 +342,12 @@ class WebDavHandler(
             // 已知长度时传 expectedSize，让 OkHttp 发精确 Content-Length，兼容性更好。
             val expected = if (exchange.chunked) null else contentLength.takeIf { it > 0 }
             val node = repo.writeStream(path, input, expectedSize = expected)
+            // 写入字节数校验：绝不把没写完的上传说成 201
+            if (expected != null && node.size != expected) {
+                LogBus.error("WebDAV 上传校验失败：${exchange.path} 期望 $expected 字节，GitHub 实际写入 ${node.size} 字节")
+                exchange.respond(500, body = "上传校验失败：字节数不一致，请重试".toByteArray(StandardCharsets.UTF_8))
+                return
+            }
             exchange.requestBytes = node.size
             exchange.respond(
                 201,
