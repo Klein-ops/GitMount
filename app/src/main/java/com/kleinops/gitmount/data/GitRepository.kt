@@ -469,7 +469,6 @@ class GitRepository(
      */
     private fun optimisticPut(norm: String, size: Long, sha: String, commitSha: String) {
         val snap = snapshot ?: return
-        if (commitSha.isBlank()) return
         val parent = parentOf(norm)
         // 补齐祖先目录节点
         var cur = parent
@@ -488,11 +487,15 @@ class GitRepository(
         siblings.removeAll { it.path == norm }
         siblings.add(node)
         snap.childrenByDir[parent] = siblings
-        snap.commitSha = commitSha
-        // 标记 dirty：下一个 head 检查周期会重拉整树，补齐乐观更新可能漏掉的
-        // 同期外部提交（本地读立刻可见 + TTL 到期后自动校正）
-        snap.dirty = true
-        snapshotCheckedAt = System.currentTimeMillis()
+        // 只有拿到本次写入产生的新提交时才更新 commitSha：
+        // 没带 commitSha（如仅确认了已存在的 .gitkeep）时只修正节点索引，不改快照版本。
+        if (commitSha.isNotBlank()) {
+            snap.commitSha = commitSha
+            // 标记 dirty：下一个 head 检查周期会重拉整树，补齐乐观更新可能漏掉的
+            // 同期外部提交（本地读立刻可见 + TTL 到期后自动校正）
+            snap.dirty = true
+            snapshotCheckedAt = System.currentTimeMillis()
+        }
     }
 
     /** 把快照里的节点内容读出来（sha 是内容哈希：缓存 sha 相同即内容一致，可长期复用） */
@@ -642,25 +645,43 @@ class GitRepository(
         reclaimIfIdle()
         val norm = normalize(path)
         if (norm == "/") return
-        if (isDirectory(norm)) return
+        if (isDirectory(norm)) {
+            // 目录已存在：补齐 .gitkeep 占位。没有占位文件时，目录一旦被清空就会从 Git 树里
+            // 消失，客户端随后 RMD/DELETE 该目录会收到"目录不存在"（旧版删目录会把占位文件
+            // 连带删掉，之后 MKCOL 又因目录存在直接提前返回、没补回来）。
+            ensureKeepFile(norm)
+            return
+        }
         if (exists(norm)) throw IOException("已存在同名文件：$norm")
         // 先确保父目录链存在（parentOf(norm) 才是 norm 的父目录）
         ensureParentDirs(norm)
-        val keepPath = toGitPath(norm) + "/" + KEEP_FILE
+        ensureKeepFile(norm)
+    }
+
+    /**
+     * 确保目录有 .gitkeep 占位文件。
+     * 快照里已经有就直接返回（不调用 GitHub，客户端高频 MKCOL 零成本）；
+     * 没有则查一次元信息，缺失就补建，并做缓存失效 + 快照乐观更新。
+     */
+    private fun ensureKeepFile(dirNorm: String) {
+        val keepNorm = if (dirNorm == "/") "/$KEEP_FILE" else "$dirNorm/$KEEP_FILE"
+        val snap = snapshot
+        if (snap != null && snap.nodesByPath.containsKey(keepNorm)) return
+        val keepPath = toGitPath(dirNorm) + "/" + KEEP_FILE
         val existing = client.getFileMeta(owner, repo, keepPath, branch)
         var keepSha = existing?.sha.orEmpty()
         var keepCommit = ""
         if (existing == null) {
             val meta = client.putFile(
                 owner, repo, keepPath, ByteArray(0),
-                null, "创建目录 ${nameOf(norm)}", branch
+                null, "创建目录 ${nameOf(dirNorm)}", branch
             )
             keepSha = meta.sha
             keepCommit = meta.commitSha
         }
-        invalidate(parentOf(norm))
-        invalidate(norm)
-        optimisticPut("$norm/$KEEP_FILE", 0L, keepSha, keepCommit)
+        invalidate(parentOf(dirNorm))
+        invalidate(dirNorm)
+        optimisticPut(keepNorm, 0L, keepSha, keepCommit)
     }
 
     /**
@@ -675,13 +696,7 @@ class GitRepository(
         if (parent == "/") return
         if (isDirectory(parent)) return
         ensureParentDirs(parent)
-        val keepPath = toGitPath(parent) + "/" + KEEP_FILE
-        if (client.getFileMeta(owner, repo, keepPath, branch) == null) {
-            val meta = client.putFile(owner, repo, keepPath, ByteArray(0), null, "创建目录 ${nameOf(parent)}", branch)
-            optimisticPut("$parent/$KEEP_FILE", 0L, meta.sha, meta.commitSha)
-        }
-        invalidate(parentOf(parent))
-        invalidate(parent)
+        ensureKeepFile(parent)
     }
 
     /**

@@ -784,7 +784,9 @@ class FtpServer(
                 repo.delete(path)
                 reply(250, "已删除")
             } catch (e: FileNotFoundException) {
-                reply(550, "文件不存在")
+                // 幂等删除：目标已经不在了，结果与客户端期望一致。
+                // 回 550"文件不存在"会让文件管理器弹错误提示（实际是客户端先删完再确认的常见流程）
+                reply(250, "已删除")
             } catch (e: IOException) {
                 // 区分"不存在"与"后端故障"：后端故障用 426 让客户端可重试，
                 // 旧实现一律 550 会让同步/备份客户端当作文件不存在
@@ -819,7 +821,9 @@ class FtpServer(
                 repo.delete(path)
                 reply(250, "目录已删除")
             } catch (e: FileNotFoundException) {
-                reply(550, "目录不存在")
+                // 幂等删除：目录内容若已被客户端逐个 DELE 清空（且没有 .gitkeep 时目录已从 Git 树消失），
+                // RMD 再来时按"已删除"成功处理，而不是回 550"目录不存在"让客户端报错
+                reply(250, "目录已删除")
             } catch (e: IOException) {
                 LogBus.warn("FTP 删除目录失败：$path → ${e.message}")
                 reply(426, "删除失败（可重试）：${e.message}")
