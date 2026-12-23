@@ -55,11 +55,6 @@ data class AppSettings(
      * 绑定/新建仓库时填的令牌会自动成为共享令牌（同时写进当前挂载点）。
      */
     val sharedToken: String = "",
-    /**
-     * 分片并行下载线程数（1~32，默认 [GitRepository.DEFAULT_DOWNLOAD_THREADS]）。
-     * 大文件按 1MB 分片后，同时从 GitHub 拉取的片数；32 为上限。
-     */
-    val downloadThreads: Int = GitRepository.DEFAULT_DOWNLOAD_THREADS,
 ) {
     /** 当前激活挂载点；无挂载点或 id 失配时回退到第一个挂载点 */
     val activeMountPoint: MountPointConfig?
@@ -190,7 +185,6 @@ class SettingsRepository(private val context: Context) {
         val HIDE_FROM_RECENTS = booleanPreferencesKey("hide_from_recents")
         val AUTO_START = booleanPreferencesKey("auto_start")
         val SERVICE_ENABLED = booleanPreferencesKey("service_enabled")
-        val DOWNLOAD_THREADS = intPreferencesKey("download_threads")
 
         // 多挂载点存储：JSON 数组（挂载点字段水平冗余在每条记录里，token 逐挂载点加密）
         val MOUNT_POINTS_JSON = stringPreferencesKey("accounts_json")
@@ -213,10 +207,6 @@ class SettingsRepository(private val context: Context) {
         // 用第一个已配置挂载点的令牌作为共享令牌，保证"所有挂载点默认共享"开箱即用。
         val sharedToken = TokenCrypto.decrypt(p[Keys.SHARED_TOKEN] ?: "")
             .ifBlank { mountPoints.firstOrNull { it.token.isNotBlank() }?.token ?: "" }
-        val downloadThreads = (p[Keys.DOWNLOAD_THREADS] ?: GitRepository.DEFAULT_DOWNLOAD_THREADS)
-            .coerceIn(1, GitRepository.MAX_DOWNLOAD_THREADS)
-        // 读取到即生效：设置改动后无需重启服务，下一次下载立即用新线程数
-        GitRepository.setDownloadThreads(downloadThreads)
         AppSettings(
             loopbackOnly = p[Keys.LOOPBACK_ONLY] ?: false,
             hideFromRecents = p[Keys.HIDE_FROM_RECENTS] ?: false,
@@ -225,7 +215,6 @@ class SettingsRepository(private val context: Context) {
             mountPoints = mountPoints,
             activeMountPointId = activeId,
             sharedToken = sharedToken,
-            downloadThreads = downloadThreads,
         )
     }
         .flowOn(Dispatchers.IO)
@@ -457,14 +446,11 @@ class SettingsRepository(private val context: Context) {
         loopbackOnly: Boolean,
         autoStart: Boolean,
         hideFromRecents: Boolean = false,
-        downloadThreads: Int = GitRepository.DEFAULT_DOWNLOAD_THREADS,
     ) {
         context.dataStore.edit { p ->
             p[Keys.LOOPBACK_ONLY] = loopbackOnly
             p[Keys.AUTO_START] = autoStart
             p[Keys.HIDE_FROM_RECENTS] = hideFromRecents
-            p[Keys.DOWNLOAD_THREADS] =
-                downloadThreads.coerceIn(1, GitRepository.MAX_DOWNLOAD_THREADS)
         }
     }
 
@@ -498,7 +484,6 @@ class SettingsRepository(private val context: Context) {
         cfg.put("autoStart", s.autoStart)
         cfg.put("serviceEnabled", s.serviceEnabled)
         cfg.put("activeMountPointId", s.activeMountPointId)
-        cfg.put("downloadThreads", s.downloadThreads)
         // 共享令牌明文入备份（恢复时用新设备 keystore 重加密）
         cfg.put("sharedToken", s.sharedToken)
         val mps = org.json.JSONArray()
@@ -584,9 +569,6 @@ class SettingsRepository(private val context: Context) {
             p[Keys.HIDE_FROM_RECENTS] = cfg.optBoolean("hideFromRecents", false)
             p[Keys.AUTO_START] = cfg.optBoolean("autoStart", true)
             p[Keys.SERVICE_ENABLED] = cfg.optBoolean("serviceEnabled", false)
-            p[Keys.DOWNLOAD_THREADS] = cfg.optInt(
-                "downloadThreads", GitRepository.DEFAULT_DOWNLOAD_THREADS
-            ).coerceIn(1, GitRepository.MAX_DOWNLOAD_THREADS)
         }
         return mountPoints.size
     }

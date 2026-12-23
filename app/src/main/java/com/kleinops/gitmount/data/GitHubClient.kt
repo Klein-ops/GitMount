@@ -99,14 +99,6 @@ class GitHubClient(private val token: String) {
             .readTimeout(120, TimeUnit.SECONDS)
             .writeTimeout(120, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            // 分片并行下载：同一 host 需要同时开多达 32 条连接。
-            // OkHttp 默认 maxRequestsPerHost=5、连接池只留 5 条空闲连接，
-            // 不改的话并发下载会被限成 5 条、且频繁重新握手。
-            .dispatcher(okhttp3.Dispatcher().apply {
-                maxRequests = 64
-                maxRequestsPerHost = 40
-            })
-            .connectionPool(okhttp3.ConnectionPool(40, 5, TimeUnit.MINUTES))
             .build()
     }
 

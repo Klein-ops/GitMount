@@ -6,13 +6,7 @@ import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
-import java.util.concurrent.Callable
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.ExecutionException
-import java.util.concurrent.Future
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.ThreadPoolExecutor
-import java.util.concurrent.TimeUnit
 
 /** 虚拟文件系统中的一个节点 */
 data class VfsNode(
@@ -87,49 +81,14 @@ class GitRepository(
         private const val MAX_DOWNLOAD_ATTEMPTS = 8
 
         /**
-         * 分片并行下载的线程数上限（用户可在设置页调 1~32，默认 [DEFAULT_DOWNLOAD_THREADS]）。
-         * 32 是需求上限：全局线程池大小也等于该值，最多同时开 32 条到 GitHub 的下载连接。
-         * 实测 32 条连接并行约 0.8~1MB/s，单条约 90KB/s，并发收益明显。
-         */
-        const val MAX_DOWNLOAD_THREADS = 32
-        const val DEFAULT_DOWNLOAD_THREADS = 16
-
-        /** 当前生效的分片并行线程数（@Volatile：设置页/服务线程写入，下载线程读） */
-        @Volatile
-        private var downloadThreads = DEFAULT_DOWNLOAD_THREADS
-
-        /** 设置页修改后立即调用（无需重启服务） */
-        fun setDownloadThreads(n: Int) {
-            downloadThreads = n.coerceIn(1, MAX_DOWNLOAD_THREADS)
-        }
-
-        fun getDownloadThreads(): Int = downloadThreads
-
-        /**
-         * 分片下载专用线程池：固定 MAX_DOWNLOAD_THREADS 条线程（全局最多 32 条并发 GitHub 连接），
-         * 空闲 30 秒回收线程。线程池大小固定 ⇒ 即使多客户端同时下载也不会超过 32 条连接。
-         */
-        private val partExecutor: ThreadPoolExecutor = ThreadPoolExecutor(
-            MAX_DOWNLOAD_THREADS,
-            MAX_DOWNLOAD_THREADS,
-            30L,
-            TimeUnit.SECONDS,
-            LinkedBlockingQueue(),
-        ) { r -> Thread(r, "gm-download").apply { isDaemon = true } }.apply {
-            allowCoreThreadTimeOut(true)
-        }
-
-        /**
          * 大文件分片阈值：超过该大小的文件按片存储（每片一个独立 Git blob）。
          *
          * 实测（慢速网络）：GitHub API 的下载连接会在约 160 秒被对端切断，
          * 单连接只能传完约 10~12MB；整文件单 blob 在慢链路下永远下不完（重连还要跳过已传字节，照样超时）。
-         * 分片后每片 ≤ 1MB（约 11 秒 @90KB/s，断线重连成本也低），
-         * 并且每片是独立 blob ⇒ 下载时可以多线程并行拉取（GitHub 不支持 Range，
-         * 单 blob 无法切片并行，只有分片存储才有多线程下载的可能）。
-         * 1MB 片大小让 16~32MB 的文件就能跑满 16~32 线程。
+         * 分片后每片 ≤ 4MB，单条连接内即可完成（90KB/s 约 45 秒、50KB/s 约 80 秒），
+         * 下载时逐片拉取拼接，任一片失败只重传该片。
          */
-        private const val CHUNK_SIZE = 1L * 1024 * 1024
+        private const val CHUNK_SIZE = 4L * 1024 * 1024
 
         /** 分片在仓库里的隐藏目录（对客户端不可见，也不允许通过 FTP/WebDAV 访问到） */
         private const val CHUNK_DIR = ".gitmount"
@@ -675,120 +634,34 @@ class GitRepository(
                 return want
             }
         }
-        // 分片文件：多线程并行拉取分片（每片是独立 blob，可各自一条连接），按片序写给客户端
+        // 分片文件：逐片拉取拼接（每片 ≤ CHUNK_SIZE，单条连接内即可完成）
         val parts: List<VfsNode>? = snap?.chunksByPath?.get(norm)
         if (parts != null) {
-            val delivered = copyPartsParallel(parts, out, offset, want)
+            var skipped = offset
+            var remaining = want
+            var deliveredParts = 0L
+            for (p in parts) {
+                if (remaining <= 0L) break
+                if (skipped >= p.size) {
+                    skipped -= p.size
+                    continue
+                }
+                val partOffset = skipped
+                skipped = 0L
+                val partWant = minOf(p.size - partOffset, remaining)
+                val n = copyBlobTo(p.sha, p.name, out, partOffset, partWant)
+                deliveredParts += n
+                remaining -= n
+            }
+            if (remaining > 0L) {
+                throw IOException("分片文件内容长度不足：还差 $remaining 字节（片数 ${parts.size}）")
+            }
             out.flush()
-            return delivered
-        }
-        if (node.size > CHUNK_SIZE) {
-            // 旧式大文件（之前上传、未分片）：单 blob 且 GitHub 不支持 Range ⇒ 只能单连接下载
-            LogBus.warn(
-                "下载 ${node.name}：旧式单块大文件（${node.size} 字节，未分片）只能单连接下载，" +
-                    "无法多线程；重新上传一次该文件即会自动按 1MB 分片，之后可多线程下载"
-            )
+            return deliveredParts
         }
         val delivered = copyBlobTo(node.sha, node.name, out, offset, want)
         out.flush()
         return delivered
-    }
-
-    /**
-     * 分片并行下载：最多 [getDownloadThreads] 个片同时在飞（线程池全局上限 32），按片序写 [out]。
-     *
-     * 内存：同时在飞/已下载待写的片数 ≤ 线程数，每片 ≤ CHUNK_SIZE(1MB) ⇒ 峰值约 线程数 MB。
-     * 失败语义：任一片下载失败 → 取消其余未完成任务并抛异常（绝不返回残缺内容）；
-     * 下游写失败（客户端断开）同样取消其余任务，不再继续消耗 GitHub 流量。
-     */
-    private fun copyPartsParallel(
-        parts: List<VfsNode>,
-        out: java.io.OutputStream,
-        offset: Long,
-        want: Long,
-    ): Long {
-        class PartJob(val sha: String, val name: String, val offset: Long, val want: Long)
-
-        // 计算每个参与片的下载区间：跳过 offset 之前的片、按 limit 截断
-        val jobs = ArrayList<PartJob>(parts.size)
-        var skipped = offset
-        var remaining = want
-        for (p in parts) {
-            if (remaining <= 0L) break
-            if (skipped >= p.size) {
-                skipped -= p.size
-                continue
-            }
-            val partOffset = skipped
-            skipped = 0L
-            val partWant = minOf(p.size - partOffset, remaining)
-            jobs.add(PartJob(p.sha, p.name, partOffset, partWant))
-            remaining -= partWant
-        }
-        if (remaining > 0L) {
-            throw IOException("分片文件内容长度不足：还差 $remaining 字节（片数 ${parts.size}）")
-        }
-        if (jobs.isEmpty()) return 0L
-
-        val threads = getDownloadThreads().coerceIn(1, MAX_DOWNLOAD_THREADS)
-        if (threads == 1 || jobs.size == 1) {
-            var delivered = 0L
-            for (j in jobs) delivered += copyBlobTo(j.sha, j.name, out, j.offset, j.want)
-            return delivered
-        }
-        val window = minOf(threads, jobs.size)
-        LogBus.info("分片并行下载：${jobs.size} 片 / ${window} 线程")
-
-        val futures = HashMap<Int, Future<ByteArray>>()
-        var nextSubmit = 0
-        var nextConsume = 0
-        var delivered = 0L
-        try {
-            while (nextConsume < jobs.size) {
-                // 补满窗口：在飞任务数不超过 window
-                while (futures.size < window && nextSubmit < jobs.size) {
-                    val idx = nextSubmit
-                    val job = jobs[idx]
-                    futures[idx] = partExecutor.submit(Callable {
-                        fetchBlobToArray(job.sha, job.name, job.offset, job.want)
-                    })
-                    nextSubmit++
-                }
-                val fut = futures.remove(nextConsume)
-                    ?: throw IOException("分片下载任务缺失（第 $nextConsume 片）")
-                val bytes: ByteArray = try {
-                    fut.get()
-                } catch (e: ExecutionException) {
-                    val cause = e.cause
-                    throw if (cause is IOException) cause
-                    else IOException("分片下载失败：${cause?.message ?: cause}", cause)
-                } catch (e: InterruptedException) {
-                    Thread.currentThread().interrupt()
-                    throw IOException("分片下载被中断", e)
-                }
-                val expect = jobs[nextConsume].want
-                if (bytes.size.toLong() != expect) {
-                    throw IOException("分片内容长度不足：期望 $expect 字节，实际 ${bytes.size} 字节")
-                }
-                out.write(bytes)
-                delivered += bytes.size
-                nextConsume++
-            }
-        } catch (e: Throwable) {
-            // 任一片失败 / 下游断开：取消其余未完成任务，避免继续白耗 GitHub 带宽
-            futures.values.forEach { runCatching { it.cancel(true) } }
-            throw if (e is IOException) e else IOException(e.message ?: e.toString(), e)
-        }
-        return delivered
-    }
-
-    /** 把一个片（或片的一段）完整读进内存：片 ≤ CHUNK_SIZE(1MB)，内存可控 */
-    private fun fetchBlobToArray(sha: String, name: String, offset: Long, want: Long): ByteArray {
-        val out = java.io.ByteArrayOutputStream(
-            want.coerceAtMost(8L * 1024 * 1024).toInt()
-        )
-        copyBlobTo(sha, name, out, offset, want)
-        return out.toByteArray()
     }
 
     /**
@@ -814,8 +687,6 @@ class GitRepository(
                     skipFully(input, skip)
                     val buf = ByteArray(64 * 1024)
                     while (delivered < want) {
-                        // 分片任务被取消（其他片失败/客户端断开）时尽快停止，别继续占着连接读
-                        if (Thread.currentThread().isInterrupted) throw IOException("下载已取消")
                         val max = minOf(buf.size.toLong(), want - delivered).toInt()
                         val n = input.read(buf, 0, max)
                         if (n < 0) break
@@ -835,7 +706,6 @@ class GitRepository(
                 }
             } catch (e: IOException) {
                 if (downstreamError != null) break
-                if (Thread.currentThread().isInterrupted) throw e
                 if (delivered > startDelivered && attempt < MAX_DOWNLOAD_ATTEMPTS) {
                     LogBus.warn(
                         "下载 $name 中途被断开（已写 $delivered/$want 字节），" +
