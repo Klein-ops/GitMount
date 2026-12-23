@@ -422,16 +422,21 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         loopbackOnly: Boolean,
         autoStart: Boolean,
         hideFromRecents: Boolean,
+        downloadThreads: Int,
         onSaved: () -> Unit = {},
     ) {
         viewModelScope.launch {
+            val threads = downloadThreads.coerceIn(1, com.kleinops.gitmount.data.GitRepository.MAX_DOWNLOAD_THREADS)
             settingsRepo.saveBackgroundSettings(
-                loopbackOnly, autoStart, hideFromRecents,
+                loopbackOnly, autoStart, hideFromRecents, threads,
             )
+            // 立即生效：不需要重启服务，下一次大文件下载就用新线程数
+            com.kleinops.gitmount.data.GitRepository.setDownloadThreads(threads)
             LogBus.info(
                 "后台设置已保存：${if (loopbackOnly) "仅本机" else "局域网"} / " +
                     "${if (hideFromRecents) "后台隐藏" else "任务列表可见"} / " +
-                    "${if (autoStart) "自启动开" else "自启动关"}"
+                    "${if (autoStart) "自启动开" else "自启动关"} / " +
+                    "下载并发 $threads 线程"
             )
             onSaved()
         }

@@ -29,6 +29,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -88,6 +89,7 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
     var loopbackOnly by remember(settings.loopbackOnly) { mutableStateOf(settings.loopbackOnly) }
     var hideFromRecents by remember(settings.hideFromRecents) { mutableStateOf(settings.hideFromRecents) }
     var autoStart by remember(settings.autoStart) { mutableStateOf(settings.autoStart) }
+    var downloadThreads by remember(settings.downloadThreads) { mutableStateOf(settings.downloadThreads) }
 
     fun openBatterySettings() {
         runCatching {
@@ -294,6 +296,27 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                         Text(stringResourceSafe(R.string.settings_bg_battery_btn))
                     }
                 }
+                Spacer(Modifier.height(6.dp))
+                // 下载并发线程数：大文件分片存储后多线程并行拉取（1~32，默认16，32为上限）
+                Column(modifier = Modifier.fillMaxWidth()) {
+                    Text(
+                        "下载并发线程数：$downloadThreads 线程",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Text(
+                        "大文件按 1MB 分片后同时从 GitHub 拉取 $downloadThreads 个分片（1~32，32 为上限）。" +
+                            "数值越大越快，也越耗内存与电量；只对分片存储的大文件生效。",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Slider(
+                        value = downloadThreads.toFloat(),
+                        onValueChange = { downloadThreads = it.toInt().coerceIn(1, 32) },
+                        valueRange = 1f..32f,
+                        steps = 30,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
 
             Spacer(Modifier.height(4.dp))
@@ -307,6 +330,7 @@ fun SettingsScreen(vm: MainViewModel, onBack: () -> Unit) {
                         loopbackOnly = loopbackOnly,
                         autoStart = autoStart,
                         hideFromRecents = hideFromRecents,
+                        downloadThreads = downloadThreads,
                         onSaved = {
                             if (restartNeeded) {
                                 LogBus.info("网络与后台设置已变更，自动重启服务使新设置生效")
