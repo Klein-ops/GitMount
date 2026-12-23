@@ -68,6 +68,10 @@ class WebDavHandler(
                 if (e.code == 404) exchange.respond(404) else respondBackendFailure(exchange, e)
             } catch (e: IOException) {
                 respondBackendFailure(exchange, e)
+            } catch (e: Exception) {
+                // JSON 解析失败等运行时异常也按后端故障回 503（可重试），
+                // 不让单个请求的意外异常冒泡到连接层/线程
+                respondBackendFailure(exchange, e)
             }
 
             // 低频摘要日志：只记录写操作与异常响应，读操作（OPTIONS/PROPFIND/GET/HEAD/LOCK/UNLOCK）
@@ -276,22 +280,85 @@ class WebDavHandler(
                 extra = mapOf(
                     "Content-Disposition" to "inline",
                     "ETag" to "\"${node.sha}\"",
+                    "Accept-Ranges" to "bytes",
                     "Content-Length" to node.size.toString(),
                 ),
             )
             return
         }
-        // 读失败交给顶层统一映射：FileNotFound→404、GitHub/网络错误→503（可重试）
-        val bytes = repo.read(path)
-        exchange.respond(
-            200,
-            contentType = mimeType(node.name),
-            body = bytes,
-            extra = mapOf(
-                "Content-Disposition" to "inline",
-                "ETag" to "\"${node.sha}\"",
-            ),
+        // GET 文件：流式写出（边从 GitHub 收边发给客户端，不整包进内存）
+        // 支持 Range：客户端断线后可从已收字节续传（浏览器下载器/同步工具常用）
+        var from = 0L
+        var to = node.size - 1
+        var partial = false
+        val rangeHeader = exchange.header("range")
+        if (rangeHeader != null) {
+            val parsed = parseSingleRange(rangeHeader, node.size)
+            if (parsed != null) {
+                if (parsed.first < 0L) {
+                    // 范围越界：按 RFC 7233 回 416 + 实际长度
+                    exchange.respond(
+                        416,
+                        extra = mapOf("Content-Range" to "bytes */${node.size}"),
+                    )
+                    return
+                }
+                from = parsed.first
+                to = parsed.second
+                partial = true
+            }
+        }
+        val length = if (node.size <= 0L) 0L else (to - from + 1)
+        val headers = mutableMapOf(
+            "Content-Disposition" to "inline",
+            "ETag" to "\"${node.sha}\"",
+            "Accept-Ranges" to "bytes",
+            "Content-Length" to length.toString(),
         )
+        if (partial) headers["Content-Range"] = "bytes $from-$to/${node.size}"
+        exchange.respond(
+            if (partial) 206 else 200,
+            contentType = mimeType(node.name),
+            extra = headers,
+        )
+        if (length > 0L) {
+            // 下载失败（GitHub 中断且续传也失败）会抛异常：此时响应头已发出，
+            // HttpServer 会断开连接；客户端因 Content-Length 不足知道传输不完整，不会当成下载成功
+            exchange.bodyWriter = { out ->
+                val written = repo.copyTo(path, out, from, length)
+                ServerController.addTraffic(0, written)
+            }
+        }
+    }
+
+    /**
+     * 解析单段 Range 头（bytes=a-b / bytes=a- / bytes=-n）。
+     * 返回 null = 无法解析或非单段（按整文件 200 返回，客户端都能处理）；
+     * 返回 first<0 = 范围越界（调用方回 416）。
+     */
+    private fun parseSingleRange(header: String, size: Long): Pair<Long, Long>? {
+        val h = header.trim()
+        if (!h.startsWith("bytes=", ignoreCase = true)) return null
+        val spec = h.substring(6).trim()
+        if (spec.isEmpty() || spec.contains(',')) return null
+        val dash = spec.indexOf('-')
+        if (dash < 0) return null
+        val startStr = spec.substring(0, dash).trim()
+        val endStr = spec.substring(dash + 1).trim()
+        if (size <= 0L) return -1L to -1L
+        if (startStr.isEmpty()) {
+            // bytes=-N：最后 N 字节
+            val n = endStr.toLongOrNull() ?: return null
+            if (n <= 0L) return -1L to -1L
+            val from = (size - n).coerceAtLeast(0L)
+            return from to (size - 1)
+        }
+        val from = startStr.toLongOrNull() ?: return null
+        if (from < 0L || from >= size) return -1L to -1L
+        val to = if (endStr.isEmpty()) size - 1
+        else (endStr.toLongOrNull() ?: return null).coerceAtMost(size - 1)
+        if (to < from) return -1L to -1L
+        return from to to
     }
 
     /** 目录 GET 的极简 HTML 索引（供浏览器/探测请求使用，不参与同步逻辑） */

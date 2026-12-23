@@ -71,20 +71,30 @@ class FtpServer(
             while (running.get()) {
                 try {
                     val socket = ss.accept()
-                    pool.execute {
-                        ServerController.sessionOpened()
-                        // 会话级活跃占用：连接建立→断开全程占用挂载点标记，
-                        // 防止长连接/传输期间该挂载点被空闲回收仓库缓存
-                        MountPointManager.beginOp(mountPointId)
-                        try {
-                            FtpSession(socket).run()
-                        } finally {
-                            MountPointManager.endOp(mountPointId)
-                            ServerController.sessionClosed()
+                    try {
+                        pool.execute {
+                            ServerController.sessionOpened()
+                            // 会话级活跃占用：连接建立→断开全程占用挂载点标记，
+                            // 防止长连接/传输期间该挂载点被空闲回收仓库缓存
+                            MountPointManager.beginOp(mountPointId)
+                            try {
+                                FtpSession(socket).run()
+                            } catch (e: Throwable) {
+                                // 会话异常绝不能冒出线程：Android 上线程未捕获异常会杀掉整个进程
+                                LogBus.error("FTP 会话异常（已隔离）：${e.javaClass.simpleName}: ${e.message}")
+                            } finally {
+                                MountPointManager.endOp(mountPointId)
+                                ServerController.sessionClosed()
+                            }
                         }
+                    } catch (e: Throwable) {
+                        runCatching { socket.close() }
                     }
-                } catch (e: IOException) {
-                    if (running.get()) logger("FTP accept 异常: ${e.message}")
+                } catch (e: Throwable) {
+                    // 正常停止（running=false, close() 导致 accept 抛异常）时退出循环；
+                    // 其余异常记一条日志继续 accept，不让监听线程死掉
+                    if (!running.get()) break
+                    logger("FTP accept 异常（已隔离）: ${e.javaClass.simpleName}: ${e.message}")
                 }
             }
         }.apply { name = "ftp-accept"; isDaemon = true }.start()
@@ -149,10 +159,18 @@ class FtpServer(
                     val idx = line.indexOf(' ')
                     val cmd = (if (idx < 0) line else line.substring(0, idx)).uppercase(Locale.US)
                     val arg = if (idx < 0) "" else line.substring(idx + 1)
-                    if (!dispatch(cmd, arg)) break
+                    // 单条命令内的意外异常必须就地收敛：Android 上线程未捕获异常会直接杀掉整个应用进程
+                    val keep = try {
+                        dispatch(cmd, arg)
+                    } catch (e: Throwable) {
+                        LogBus.error("FTP 命令 $cmd 异常（已隔离）：${e.javaClass.simpleName}: ${e.message}")
+                        runCatching { reply(451, "服务器内部错误（${e.javaClass.simpleName}），请重试") }
+                        true
+                    }
+                    if (!keep) break
                 }
-            } catch (e: IOException) {
-                // 客户端断开，正常退出
+            } catch (e: Throwable) {
+                // 客户端断开 / 读取超时，正常退出；其他异常也只结束本会话，不影响服务
             } finally {
                 closePassive()
                 try {
@@ -690,25 +708,39 @@ class FtpServer(
 
         private fun doRetr(arg: String) {
             val path = resolve(arg)
+            val node = try {
+                repo.stat(path)
+            } catch (e: IOException) {
+                LogBus.warn("FTP RETR 查询失败：$path → ${e.message}")
+                reply(426, "仓库暂时不可用（可重试）：${e.message}")
+                return
+            }
+            if (node == null || node.isDirectory) {
+                restartOffset = 0
+                reply(550, "文件不存在")
+                return
+            }
+            // 断点续传偏移：REST 指定的位置有效时从该处开始（0 或越界则整文件）
+            val offset = restartOffset
+            restartOffset = 0
+            val from = if (offset in 1 until node.size) offset else 0L
             reply(150, "开始下载")
             val dataSocket = openDataSocket() ?: return
             try {
-                var bytes = repo.read(path)
-                if (restartOffset in 1 until bytes.size.toLong()) {
-                    bytes = bytes.copyOfRange(restartOffset.toInt(), bytes.size)
-                }
-                restartOffset = 0
+                // 流式下载：边从 GitHub 收边写给客户端（不整包进内存），中途断开由 copyTo 续传
                 val out = dataSocket.getOutputStream()
-                out.write(bytes)
+                val written = repo.copyTo(path, out, from)
                 out.flush()
                 dataSocket.close()
-                ServerController.addTraffic(0, bytes.size.toLong())
+                ServerController.addTraffic(0, written)
                 reply(226, "下载完成")
             } catch (e: Exception) {
                 try {
                     dataSocket.close()
                 } catch (_: IOException) {
                 }
+                // 失败必须留痕：旧实现只回 426 不记日志，导致"下载不下来"时日志里查不到任何线索
+                LogBus.warn("FTP RETR 下载失败：$path → ${e.message}")
                 reply(426, "读取失败（可重试）：${e.message}")
             }
         }

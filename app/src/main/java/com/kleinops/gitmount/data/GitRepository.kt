@@ -74,6 +74,26 @@ class GitRepository(
         private const val SNAPSHOT_RETRY_BACKOFF_MS = 1_500L
 
         /**
+         * 单次下载（copyTo）允许的"重新取流续传"次数上限。
+         * 慢速网络下 GitHub 的 blob 连接会在约 160 秒被对端断开一次，
+         * 每次重连都能在前一次已写字节的基础上继续推进；上限只是防止病态情况下无限循环。
+         */
+        private const val MAX_DOWNLOAD_ATTEMPTS = 8
+
+        /**
+         * 大文件分片阈值：超过该大小的文件按片存储（每片一个独立 Git blob）。
+         *
+         * 实测（慢速网络）：GitHub API 的下载连接会在约 160 秒被对端切断，
+         * 单连接只能传完约 10~12MB；整文件单 blob 在慢链路下永远下不完（重连还要跳过已传字节，照样超时）。
+         * 分片后每片 ≤ 4MB，单条连接内即可完成（90KB/s 约 45 秒、50KB/s 约 80 秒），
+         * 下载时逐片拉取拼接，任一片失败只重传该片。
+         */
+        private const val CHUNK_SIZE = 4L * 1024 * 1024
+
+        /** 分片在仓库里的隐藏目录（对客户端不可见，也不允许通过 FTP/WebDAV 访问到） */
+        private const val CHUNK_DIR = ".gitmount"
+
+        /**
          * 空闲回收阈值：距最后一次文件系统访问超过该时长，认为服务处于空闲，
          * 清空全部缓存把内存还给系统（下次访问自然重建）。
          */
@@ -123,8 +143,13 @@ class GitRepository(
         val nodesByPath: ConcurrentHashMap<String, VfsNode>,
         val childrenByDir: ConcurrentHashMap<String, MutableList<VfsNode>>,
         /**
+         * 分片文件映射：逻辑路径 -> 按序排列的片节点（片节点 path 是仓库内的隐藏片路径，
+         * sha/size 是该片自身的）。对客户端完全透明：它只看到一个完整的大文件。
+         */
+        val chunksByPath: ConcurrentHashMap<String, List<VfsNode>> = ConcurrentHashMap(),
+        /**
          * 是否经过本地乐观更新（optimisticPut）：
-         * 本地写入只改一个节点，可能漏掉同期其他设备提交的变化，因此下一次
+         * 本地只改一个节点，可能漏掉同期其他设备提交的变化，因此下一次
          * head 确认后必须重新拉一遍完整树把快照校正回来。
          */
         @Volatile var dirty: Boolean = false,
@@ -277,9 +302,9 @@ class GitRepository(
         fileCacheBytes.addAndGet(bytes.size.toLong())
     }
 
-    /** 对客户端可见的列表（隐藏 .gitkeep 占位文件） */
+    /** 对客户端可见的列表（隐藏 .gitkeep 占位文件与内部隐藏分片目录） */
     fun visibleList(path: String): List<VfsNode> =
-        list(path).filter { it.name != KEEP_FILE }
+        list(path).filter { it.name != KEEP_FILE && it.name != CHUNK_DIR }
 
     /** 列目录：有整树快照时直接读内存索引，否则退回逐目录 Contents API */
     fun list(path: String, useCache: Boolean = true): List<VfsNode> {
@@ -441,10 +466,25 @@ class GitRepository(
             children.getOrPut(parent) { ArrayList() }.add(node)
         }
 
+        // 分片目录里的片：按"逻辑路径"分组；分片目录本身与其内所有条目都不进入可见目录树
+        val chunkPrefix = "/$CHUNK_DIR/"
+        val partsByLogical = HashMap<String, MutableList<Pair<Int, VfsNode>>>()
+
         for (e in entries) {
             val raw = e.path.trim('/')
             if (raw.isEmpty()) continue
             val internal = "/$raw"
+            if (internal == "/$CHUNK_DIR" || internal.startsWith(chunkPrefix)) {
+                if (internal == "/$CHUNK_DIR" || e.type == "dir") continue
+                val rel = internal.removePrefix(chunkPrefix)
+                val dot = rel.lastIndexOf(".part")
+                if (dot <= 0) continue
+                val idx = rel.substring(dot + 5).toIntOrNull() ?: continue
+                val logical = "/" + rel.substring(0, dot)
+                val partNode = VfsNode(nameOf(internal), internal, false, e.size, e.sha)
+                partsByLogical.getOrPut(logical) { ArrayList() }.add(idx to partNode)
+                continue
+            }
             val parent = parentOf(internal)
             ensureDir(parent)
             val isDir = e.type == "dir"
@@ -459,7 +499,25 @@ class GitRepository(
             }
             if (isDir) children.getOrPut(internal) { ArrayList() }
         }
-        return TreeSnapshot(commitSha, byPath, children)
+
+        val chunksByPath = ConcurrentHashMap<String, List<VfsNode>>()
+        for ((logical, list) in partsByLogical) {
+            // 同一个逻辑路径同时存在单 blob（旧版本/正在被分片替换）时，以单 blob 为准：
+            // 分片写入是"先写齐所有片、最后删单 blob"，因此这期间读者看到的是完整的旧内容
+            if (byPath.containsKey(logical)) continue
+            val parts = list.sortedBy { it.first }.map { it.second }
+            val total = parts.sumOf { it.size }
+            val synthSha = chunkSyntheticSha(parts)
+            val parent = parentOf(logical)
+            ensureDir(parent)
+            val node = VfsNode(nameOf(logical), logical, false, total, synthSha)
+            byPath[logical] = node
+            val siblings = children.getOrPut(parent) { ArrayList() }
+            siblings.removeAll { it.path == logical }
+            siblings.add(node)
+            chunksByPath[logical] = parts
+        }
+        return TreeSnapshot(commitSha, byPath, children, chunksByPath)
     }
 
     /**
@@ -468,6 +526,8 @@ class GitRepository(
      * 这样"上传完立刻 PROPFIND/GET"能立即看到文件，不必等下一次 head 检查或 GitHub 列表刷新。
      */
     private fun optimisticPut(norm: String, size: Long, sha: String, commitSha: String) {
+        // 隐藏分片目录内的节点不进可见快照（对客户端不可见）
+        if (norm == "/$CHUNK_DIR" || norm.startsWith("/$CHUNK_DIR/")) return
         val snap = snapshot ?: return
         val parent = parentOf(norm)
         // 补齐祖先目录节点
@@ -487,6 +547,8 @@ class GitRepository(
         siblings.removeAll { it.path == norm }
         siblings.add(node)
         snap.childrenByDir[parent] = siblings
+        // 单 blob 写入：同一逻辑路径旧的分片映射必须清除（否则读取仍会去拉旧片）
+        snap.chunksByPath.remove(norm)
         // 只有拿到本次写入产生的新提交时才更新 commitSha：
         // 没带 commitSha（如仅确认了已存在的 .gitkeep）时只修正节点索引，不改快照版本。
         if (commitSha.isNotBlank()) {
@@ -505,9 +567,170 @@ class GitRepository(
         if (node.size == 0L && node.sha.isNotBlank()) return ByteArray(0)
         val cached = fileCache[norm]
         if (cached != null && cached.sha == node.sha) return cached.bytes
+        val parts = snapshot?.chunksByPath?.get(norm)
+        if (parts != null) {
+            // 分片文件：逐片读取并拼接
+            val out = java.io.ByteArrayOutputStream()
+            for (p in parts) out.write(client.getBlobBytes(owner, repo, p.sha))
+            val bytes = out.toByteArray()
+            putFileCache(norm, node.sha, bytes)
+            return bytes
+        }
         val bytes = client.getBlobBytes(owner, repo, node.sha)
         putFileCache(norm, node.sha, bytes)
         return bytes
+    }
+
+    /** 分片文件的合成 sha（用作 ETag / 缓存键，由各片 sha 派生） */
+    private fun chunkSyntheticSha(parts: List<VfsNode>): String =
+        "chunk:" + parts.joinToString("-") { it.sha.take(12) }
+
+    /** 逻辑路径对应的仓库内分片路径：/.gitmount/<逻辑路径>.partNNN */
+    private fun chunkInternalPath(norm: String, index: Int): String {
+        val rel = norm.trimStart('/')
+        return "/$CHUNK_DIR/$rel.part" + index.toString().padStart(3, '0')
+    }
+
+    /**
+     * 把文件内容从 [offset] 开始流式写入 [out]（最多写 [limit] 字节），返回实际写入字节数。
+     *
+     * 用于 FTP RETR / WebDAV GET 等下载：不把整个文件读进内存（大文件不再 OOM）。
+     *
+     * 断线续传：GitHub 的 blob 接口不支持 Range，且慢速网络下单条连接会被对端在约 160 秒断开。
+     * 因此当"已经写出若干字节后连接断开"时，这里重新取流、跳过已写出的字节继续写
+     * （每次重连都在前一次进度上推进，而不是从 0 重来）。
+     * 如果某一次重连没有任何推进，直接抛异常让客户端收到失败——绝不把残缺内容当成功返回。
+     */
+    fun copyTo(
+        path: String,
+        out: java.io.OutputStream,
+        offset: Long = 0L,
+        limit: Long = Long.MAX_VALUE,
+    ): Long {
+        reclaimIfIdle()
+        val norm = normalize(path)
+        if (norm == "/") throw IOException("不能读取目录")
+        val snap = ensureSnapshot()
+        val node: VfsNode? = if (snap != null) snap.nodesByPath[norm] else null
+        if (node == null) {
+            // 巨型仓库兜底（快照不可用）：整文件读入内存再写出
+            val bytes = read(norm)
+            if (offset >= bytes.size.toLong() || limit <= 0L) return 0L
+            val from = offset.toInt()
+            val len = minOf(limit, (bytes.size - from).toLong()).toInt()
+            out.write(bytes, from, len)
+            out.flush()
+            return len.toLong()
+        }
+        if (node.isDirectory) throw IOException("不能读取目录")
+        if (offset >= node.size || limit <= 0L) return 0L
+        val want = minOf(node.size - offset, limit)
+        // 小文件命中内存缓存：直接写，0 次网络请求
+        if (node.size <= 1024 * 1024) {
+            val cached = fileCache[norm]
+            if (cached != null && cached.sha == node.sha && cached.bytes.size.toLong() == node.size) {
+                out.write(cached.bytes, offset.toInt(), want.toInt())
+                out.flush()
+                return want
+            }
+        }
+        // 分片文件：逐片拉取拼接（每片 ≤ CHUNK_SIZE，单条连接内即可完成）
+        val parts: List<VfsNode>? = snap?.chunksByPath?.get(norm)
+        if (parts != null) {
+            var skipped = offset
+            var remaining = want
+            var deliveredParts = 0L
+            for (p in parts) {
+                if (remaining <= 0L) break
+                if (skipped >= p.size) {
+                    skipped -= p.size
+                    continue
+                }
+                val partOffset = skipped
+                skipped = 0L
+                val partWant = minOf(p.size - partOffset, remaining)
+                val n = copyBlobTo(p.sha, p.name, out, partOffset, partWant)
+                deliveredParts += n
+                remaining -= n
+            }
+            if (remaining > 0L) {
+                throw IOException("分片文件内容长度不足：还差 $remaining 字节（片数 ${parts.size}）")
+            }
+            out.flush()
+            return deliveredParts
+        }
+        val delivered = copyBlobTo(node.sha, node.name, out, offset, want)
+        out.flush()
+        return delivered
+    }
+
+    /**
+     * 把单个 Git blob 从 [offset] 处起最多 [want] 字节写到 [out]。
+     * 中途被 GitHub 断开且已有进展时重新取流续传；下游写失败（客户端断开）直接抛出，不重下。
+     */
+    private fun copyBlobTo(
+        sha: String,
+        name: String,
+        out: java.io.OutputStream,
+        offset: Long,
+        want: Long,
+    ): Long {
+        var delivered = 0L
+        var attempt = 0
+        var downstreamError: IOException? = null
+        while (delivered < want && downstreamError == null) {
+            attempt++
+            val startDelivered = delivered
+            val skip = offset + delivered
+            try {
+                client.openBlobStream(owner, repo, sha).use { input ->
+                    skipFully(input, skip)
+                    val buf = ByteArray(64 * 1024)
+                    while (delivered < want) {
+                        val max = minOf(buf.size.toLong(), want - delivered).toInt()
+                        val n = input.read(buf, 0, max)
+                        if (n < 0) break
+                        try {
+                            out.write(buf, 0, n)
+                        } catch (e: IOException) {
+                            // 下游（FTP/WebDAV 客户端）断开：直接失败，别再去 GitHub 重下
+                            downstreamError = e
+                            throw e
+                        }
+                        delivered += n
+                    }
+                }
+                if (downstreamError == null && delivered < want) {
+                    // 流正常结束但字节数不够：按截断处理，走重试/失败路径
+                    throw IOException("文件内容长度不足：期望 ${offset + want} 字节，实际 ${offset + delivered} 字节")
+                }
+            } catch (e: IOException) {
+                if (downstreamError != null) break
+                if (delivered > startDelivered && attempt < MAX_DOWNLOAD_ATTEMPTS) {
+                    LogBus.warn(
+                        "下载 $name 中途被断开（已写 $delivered/$want 字节），" +
+                            "重新取流续传（第 $attempt 次）：${e.message}"
+                    )
+                    continue
+                }
+                throw e
+            }
+        }
+        downstreamError?.let { throw it }
+        return delivered
+    }
+
+    /** 从流里跳过指定字节数（GitHub 不支持 Range，只能读掉）；流提前结束视为异常 */
+    private fun skipFully(input: java.io.InputStream, bytes: Long) {
+        var remaining = bytes
+        if (remaining <= 0L) return
+        val buf = ByteArray(64 * 1024)
+        while (remaining > 0L) {
+            val want = minOf(remaining, buf.size.toLong()).toInt()
+            val n = input.read(buf, 0, want)
+            if (n < 0) throw IOException("跳过已下载字节时流提前结束")
+            remaining -= n
+        }
     }
 
     /** 读取文件字节 */
@@ -569,46 +792,148 @@ class GitRepository(
         writeLock.lock()
         return try {
             ensureParentDirs(norm)
-            val gitPath = toGitPath(norm)
-            // GitHub Contents API 用 sha 做乐观锁：本服务内写已串行化，但仓库可能被
-            // 外部（网页端/另一台设备）改动，或上一次请求其实已成功但响应丢失。
-            // 遇到 409/422 时重新读取最新 sha 再写，避免把偶发冲突直接抛给客户端。
-            var attempt = 0
-            var meta: FileMeta
-            while (true) {
-                val existing = client.getFileMeta(owner, repo, gitPath, branch)
-                val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
-                try {
-                    meta = client.putFile(owner, repo, gitPath, data, existing?.sha, msg, branch)
-                    break
-                } catch (e: GitHubApiException) {
-                    if ((e.code == 409 || e.code == 422) && attempt < 2) {
-                        attempt++
-                        LogBus.warn("写入 ${nameOf(norm)} 遇 sha 冲突（${e.code}），重新读取最新 sha 重试（第 $attempt 次）")
-                        sleepQuietly(300L * attempt)
-                        continue
-                    }
-                    throw e
-                }
+            if (data.size.toLong() > CHUNK_SIZE) {
+                // 大文件：分片存储（见 CHUNK_SIZE 注释），保证以后能被完整下载
+                writeChunkedFromArray(norm, data, commitMessage)
+            } else {
+                writeSingleLocked(norm, data, commitMessage)
             }
-            invalidate(parentOf(norm))
-            invalidate(norm)
-            optimisticPut(norm, data.size.toLong(), meta.sha, meta.commitSha)
-            VfsNode(nameOf(norm), norm, false, data.size.toLong(), meta.sha)
         } finally {
             writeLock.unlock()
         }
     }
 
     /**
-     * 流式写入文件（创建或覆盖）：直接读输入流产线转发给 GitHub，不把整个文件驻留内存。
+     * 写入单 blob 文件（≤ CHUNK_SIZE）：先取最新 sha 做乐观锁（409/422 重试一次），
+     * 写完后清理同名文件遗留的分片（把大文件覆盖成小文件时）。
+     */
+    private fun writeSingleLocked(norm: String, data: ByteArray, commitMessage: String?): VfsNode {
+        val oldParts = snapshot?.chunksByPath?.get(norm).orEmpty()
+        val gitPath = toGitPath(norm)
+        val existing = client.getFileMeta(owner, repo, gitPath, branch)
+        val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
+        val meta = putBlobWithRetry(gitPath, data, msg)
+        invalidate(parentOf(norm))
+        invalidate(norm)
+        optimisticPut(norm, data.size.toLong(), meta.sha, meta.commitSha)
+        // 发布顺序：先写新内容，再删旧分片（中途失败重试即可，不会丢数据）
+        for (p in oldParts) deleteFileWithRetry(p.path, p)
+        return VfsNode(nameOf(norm), norm, false, data.size.toLong(), meta.sha)
+    }
+
+    /** 写入仓库内单个 blob（带 409/422 sha 冲突重试）。gitPath 为仓库相对路径 */
+    private fun putBlobWithRetry(gitPath: String, data: ByteArray, commitMessage: String): FileMeta {
+        var existingSha = client.getFileMeta(owner, repo, gitPath, branch)?.sha
+        var attempt = 0
+        while (true) {
+            try {
+                return client.putFile(owner, repo, gitPath, data, existingSha, commitMessage, branch)
+            } catch (e: GitHubApiException) {
+                if ((e.code == 409 || e.code == 422) && attempt < 2) {
+                    attempt++
+                    LogBus.warn(
+                        "写入 ${gitPath.substringAfterLast('/')} 遇 sha 冲突（${e.code}），" +
+                            "重新读取最新 sha 重试（第 $attempt 次）"
+                    )
+                    existingSha = client.getFileMeta(owner, repo, gitPath, branch)?.sha
+                    sleepQuietly(300L * attempt)
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    /** 写入分片文件（数据在内存里；调用方保证 data.size > CHUNK_SIZE） */
+    private fun writeChunkedFromArray(norm: String, data: ByteArray, commitMessage: String?): VfsNode {
+        ensureParentDirs(chunkInternalPath(norm, 0))
+        val baseMsg = commitMessage ?: "上传 ${nameOf(norm)}"
+        val parts = ArrayList<VfsNode>()
+        var pos = 0
+        var index = 0
+        var lastCommit = ""
+        while (pos < data.size) {
+            val end = minOf(pos + CHUNK_SIZE.toInt(), data.size)
+            val chunk = data.copyOfRange(pos, end)
+            val partPath = chunkInternalPath(norm, index)
+            val meta = putBlobWithRetry(toGitPath(partPath), chunk, "$baseMsg（分片 ${index + 1}）")
+            if (meta.commitSha.isNotBlank()) lastCommit = meta.commitSha
+            parts.add(VfsNode(nameOf(partPath), partPath, false, chunk.size.toLong(), meta.sha))
+            pos = end
+            index++
+        }
+        return finalizeChunkedWrite(norm, parts, lastCommit)
+    }
+
+    /** 写入分片文件（输入流；first 为已读出的第一片，后续片继续从 input 读） */
+    private fun writeChunkedFromStream(
+        norm: String,
+        first: ByteArray,
+        input: java.io.InputStream,
+        commitMessage: String?,
+    ): VfsNode {
+        ensureParentDirs(chunkInternalPath(norm, 0))
+        val baseMsg = commitMessage ?: "上传 ${nameOf(norm)}"
+        val parts = ArrayList<VfsNode>()
+        var buf: ByteArray = first
+        var index = 0
+        var lastCommit = ""
+        while (true) {
+            val partPath = chunkInternalPath(norm, index)
+            val meta = putBlobWithRetry(toGitPath(partPath), buf, "$baseMsg（分片 ${index + 1}）")
+            if (meta.commitSha.isNotBlank()) lastCommit = meta.commitSha
+            parts.add(VfsNode(nameOf(partPath), partPath, false, buf.size.toLong(), meta.sha))
+            index++
+            val next = ByteArray(CHUNK_SIZE.toInt())
+            var filled = 0
+            while (filled < next.size) {
+                val n = input.read(next, filled, next.size - filled)
+                if (n < 0) break
+                filled += n
+            }
+            if (filled == 0) break
+            buf = if (filled == next.size) next else next.copyOf(filled)
+        }
+        return finalizeChunkedWrite(norm, parts, lastCommit)
+    }
+
+    /**
+     * 分片写完后的收尾：
+     * 1) 删掉旧分片里多出来的片（新版本片数更少时）；
+     * 2) 删掉同一逻辑路径上的旧单 blob（若有）——之后该路径只由分片表示；
+     * 3) 失效缓存 + 更新本地快照（立即可见）。
+     */
+    private fun finalizeChunkedWrite(norm: String, parts: List<VfsNode>, commitSha: String): VfsNode {
+        val oldParts = snapshot?.chunksByPath?.get(norm).orEmpty()
+        for (i in parts.size until oldParts.size) {
+            deleteFileWithRetry(oldParts[i].path, oldParts[i])
+        }
+        val single = client.getFileMeta(owner, repo, toGitPath(norm), branch)
+        if (single != null) {
+            deleteFileWithRetry(norm, VfsNode(nameOf(norm), norm, false, single.size, single.sha))
+        }
+        invalidate(parentOf(norm))
+        invalidate(norm)
+        val total = parts.sumOf { it.size }
+        val synthSha = chunkSyntheticSha(parts)
+        optimisticPut(norm, total, synthSha, commitSha)
+        snapshot?.chunksByPath?.put(norm, parts)
+        return VfsNode(nameOf(norm), norm, false, total, synthSha)
+    }
+
+    /**
+     * 流式写入文件（创建或覆盖），不把整个文件驻留内存。
      *
-     * 用于 FTP 上传：数据连接收到的字节边收边 base64 发往 GitHub（chunked），
-     * FTP 客户端的进度会被 GitHub 公网真实上传速度拖住，
-     * 消除"客户端 100% 但 GitHub 才刚开始传"的假完成。
+     * 行为：
+     * - 文件 ≤ CHUNK_SIZE：整文件写入单个 blob；
+     * - 文件 > CHUNK_SIZE：按 CHUNK_SIZE 分片，每片一个独立 Git blob（存到仓库内隐藏目录 .gitmount/），
+     *   对客户端仍然是一个完整文件（stat/list/读/删都按逻辑文件处理）。
+     *   分片的原因见 CHUNK_SIZE 注释：慢链路单条连接传不完几十 MB 的单 blob。
+     * 读取输入流是"边收边上传"：每凑满一片就立刻 PUT 到 GitHub，客户端进度受 GitHub 上传速度牵制，
+     * 不会出现"客户端 100% 但还没真正写完"的假完成。
      *
-     * @param input 上传数据流；调用方需配置 soTimeout，read 空闲超时（SocketTimeoutException）
-     *              视为数据已发完（与 readLimited 的 DATA_IDLE_TIMEOUT 语义一致）。
+     * @param input 上传数据流；调用方需配置 soTimeout，read 空闲超时视为传输失败（见 wrapDataStream）
+     * @param expectedSize 已知总字节数（仅作调用方提示，当前实现按实际读到的字节决定是否分片）
      */
     fun writeStream(
         path: String,
@@ -624,17 +949,21 @@ class GitRepository(
         writeLock.lock()
         return try {
             ensureParentDirs(norm)
-            val gitPath = toGitPath(norm)
-            val existing = client.getFileMeta(owner, repo, gitPath, branch)
-            val msg = commitMessage ?: if (existing == null) "上传 ${nameOf(norm)}" else "更新 ${nameOf(norm)}"
-            val meta = client.putFileStream(
-                owner, repo, gitPath, input, existing?.sha, msg, branch,
-                expectedSize = expectedSize,
-            )
-            invalidate(parentOf(norm))
-            invalidate(norm)
-            optimisticPut(norm, meta.size, meta.sha, meta.commitSha)
-            VfsNode(nameOf(norm), norm, false, meta.size, meta.sha)
+            // 先读满一片：不足一片 ⇒ 整个文件 ≤ CHUNK_SIZE，走单 blob；
+            // 读满 ⇒ 文件大于 CHUNK_SIZE，分片存储（避免大文件在慢链路下下不完，见 CHUNK_SIZE）
+            val buf = ByteArray(CHUNK_SIZE.toInt())
+            var filled = 0
+            while (filled < buf.size) {
+                val n = input.read(buf, filled, buf.size - filled)
+                if (n < 0) break
+                filled += n
+            }
+            if (filled < buf.size) {
+                val data = if (filled == 0) ByteArray(0) else buf.copyOf(filled)
+                writeSingleLocked(norm, data, commitMessage)
+            } else {
+                writeChunkedFromStream(norm, buf, input, commitMessage)
+            }
         } finally {
             writeLock.unlock()
         }
@@ -716,7 +1045,7 @@ class GitRepository(
             val node = stat(norm) ?: throw FileNotFoundException("不存在：$norm")
 
             if (!node.isDirectory) {
-                deleteFileWithRetry(norm, node)
+                deleteNode(norm, node)
                 invalidate(parentOf(norm))
                 invalidate(norm)
                 clearSnapshot()
@@ -729,6 +1058,26 @@ class GitRepository(
         } finally {
             writeLock.unlock()
         }
+    }
+
+    /**
+     * 删除一个文件节点：分片文件逐片删除（并清掉可能残留的旧单 blob）；普通文件直接删。
+     * （目录递归删除时也会走到这里，所以分片文件必须在同一入口处理）
+     */
+    private fun deleteNode(norm: String, node: VfsNode) {
+        val parts = snapshot?.chunksByPath?.get(norm)
+        if (parts != null) {
+            for (p in parts) deleteFileWithRetry(p.path, p)
+            deleteSingleBlobIfAny(norm)
+            return
+        }
+        deleteFileWithRetry(norm, node)
+    }
+
+    /** 若仓库里存在该路径的单 blob（分片文件的旧表示/残留）则删除，不存在则什么都不做 */
+    private fun deleteSingleBlobIfAny(norm: String) {
+        val meta = client.getFileMeta(owner, repo, toGitPath(norm), branch) ?: return
+        deleteFileWithRetry(norm, VfsNode(nameOf(norm), norm, false, meta.size, meta.sha))
     }
 
     /** 丢弃整树快照，下一次读取重新从 GitHub 拉取（删除后无法本地乐观更新时使用） */
@@ -756,6 +1105,8 @@ class GitRepository(
                 client.deleteFile(owner, repo, gitPath, sha, "删除 ${node.name}", branch)
                 return
             } catch (e: GitHubApiException) {
+                // 已经被删掉（并发删除/上次请求其实成功但响应丢失）：视为删除成功
+                if (e.code == 404) return
                 // Contents API 删除遇 sha 过期返回 422（部分场景返回 409）
                 if ((e.code == 422 || e.code == 409) && attempt < 2) {
                     attempt++
@@ -787,7 +1138,7 @@ class GitRepository(
             if (child.isDirectory) {
                 deleteDirectoryRecursive(child.path)
             } else {
-                deleteFileWithRetry(child.path, child)
+                deleteNode(child.path, child)
             }
         }
         invalidate(normDir)

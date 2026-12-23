@@ -56,9 +56,15 @@ class HttpServer(
             while (running.get()) {
                 try {
                     val socket = serverSocket.accept()
-                    pool.execute { handle(socket) }
-                } catch (e: IOException) {
-                    if (running.get()) e.printStackTrace()
+                    try {
+                        pool.execute { handle(socket) }
+                    } catch (e: Throwable) {
+                        runCatching { socket.close() }
+                    }
+                } catch (e: Throwable) {
+                    // 监听异常不能冒出线程：Android 上线程未捕获异常会杀掉整个进程。
+                    // 正常停止（running=false，close() 导致 accept 抛异常）时退出循环。
+                    if (!running.get()) break
                 }
             }
         }.apply { name = "dav-accept"; isDaemon = true }.start()
@@ -107,14 +113,25 @@ class HttpServer(
                             // 流量打点：请求体=上传（流式上传用实际写入字节数），响应体=下载
                             ServerController.addTraffic(exchange.requestBytes, exchange.bodyBytes.size.toLong())
                             if (!drained) break
-                        } catch (e: Exception) {
-                            // 处理器抛异常时回 500
-                            try {
-                                val err = HttpExchange(exchange.method, exchange.path, emptyMap(), ByteArray(0), false)
-                                err.status = 500
-                                err.bodyBytes = (e.message ?: "Internal Server Error").toByteArray()
-                                err.writeTo(output)
-                            } catch (_: IOException) {
+                        } catch (e: Throwable) {
+                            // 处理器抛异常时回 500；但流式响应（大文件下载）若已开始写出正文，
+                            // 响应头/部分正文已发出去，此时不能再改状态码，直接断开连接——
+                            // 客户端会因 Content-Length 不足知道传输不完整，而不是把半截当完整文件。
+                            if (!exchange.responseStarted) {
+                                try {
+                                    val err = HttpExchange(exchange.method, exchange.path, emptyMap(), ByteArray(0), false)
+                                    err.status = 500
+                                    err.bodyBytes = (e.message ?: "Internal Server Error").toByteArray()
+                                    err.writeTo(output)
+                                } catch (_: IOException) {
+                                }
+                            } else {
+                                // 流式响应中途失败（下载中断）：记录原因，连接直接断开，
+                                // 客户端会因 Content-Length 不足得知传输不完整
+                                com.kleinops.gitmount.service.LogBus.warn(
+                                    "WebDAV ${exchange.method} ${exchange.path} 传输中断（响应不完整）：" +
+                                        "${e.javaClass.simpleName}: ${e.message}"
+                                )
                             }
                             // 异常时剩余请求体可能未消费，连接状态不可靠，断开避免污染下一个请求
                             break
@@ -124,6 +141,8 @@ class HttpServer(
                     }
                 }
             }
+        } catch (e: Throwable) {
+            // 连接处理中的任何异常（含解析/IO）都不能冒出线程，否则会杀掉整个应用进程
         } finally {
             try {
                 socket.close()
@@ -270,6 +289,15 @@ class HttpExchange(
     var responseHeaders: MutableMap<String, String> = mutableMapOf()
     var bodyBytes: ByteArray = ByteArray(0)
 
+    /**
+     * 流式响应体：非 null 时 writeTo 先写响应头（含 Content-Length），再调用它把正文直接写入输出流，
+     * [bodyBytes] 被忽略。用于大文件下载（边从 GitHub 收边发给客户端，不整包进内存）。
+     */
+    var bodyWriter: ((OutputStream) -> Unit)? = null
+
+    /** 响应头是否已写出（流式响应中断后不能再补写 500 错误响应，只能断开连接） */
+    var responseStarted: Boolean = false
+
     /** 实际上传字节数（流量统计用）：大文件流式上传时由 handler 写入实际值 */
     var requestBytes: Long = body.size.toLong()
 
@@ -308,20 +336,28 @@ class HttpExchange(
             head.append("Connection: ").append(if (keepAlive) "keep-alive" else "close").append("\r\n")
         }
         head.append("\r\n")
+        responseStarted = true
         out.write(head.toString().toByteArray(StandardCharsets.ISO_8859_1))
-        if (bodyBytes.isNotEmpty()) out.write(bodyBytes)
+        val writer = bodyWriter
+        if (writer != null) {
+            writer.invoke(out)
+            out.flush()
+        } else if (bodyBytes.isNotEmpty()) {
+            out.write(bodyBytes)
+        }
     }
 
     companion object {
         fun reasonPhrase(code: Int): String = when (code) {
             100 -> "Continue"; 200 -> "OK"; 201 -> "Created"; 204 -> "No Content"
+            206 -> "Partial Content"
             207 -> "Multi-Status"; 301 -> "Moved Permanently"; 304 -> "Not Modified"
             400 -> "Bad Request"; 401 -> "Unauthorized"; 403 -> "Forbidden"
             404 -> "Not Found"; 405 -> "Method Not Allowed"; 409 -> "Conflict"
             411 -> "Length Required"; 412 -> "Precondition Failed"
             413 -> "Payload Too Large"; 415 -> "Unsupported Media Type"
-            423 -> "Locked"; 500 -> "Internal Server Error"; 501 -> "Not Implemented"
-            503 -> "Service Unavailable"; else -> "Unknown"
+            416 -> "Range Not Satisfiable"; 423 -> "Locked"; 500 -> "Internal Server Error"
+            501 -> "Not Implemented"; 503 -> "Service Unavailable"; else -> "Unknown"
         }
     }
 }

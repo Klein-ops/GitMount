@@ -2,13 +2,16 @@ package com.kleinops.gitmount.data
 
 import android.util.Base64
 import com.kleinops.gitmount.service.LogBus
+import java.io.ByteArrayInputStream
 import java.io.IOException
+import java.io.InputStream
 import java.util.concurrent.TimeUnit
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.Response
 import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONObject
@@ -84,6 +87,9 @@ data class RepoInfo(
 class GitHubClient(private val token: String) {
 
     companion object {
+        /** 单个 blob 允许读入内存/流式下载的上限（GitHub 文档上限 100MB） */
+        private const val MAX_BLOB_BYTES = 100L * 1000 * 1000
+
         /**
          * 全应用共享的 OkHttpClient：连接池/线程池复用，避免每激活一个挂载点就新建一整套。
          * 网络稳定性：允许连接层失败重试；请求级重试（含 5xx/限流）在 execute 里统一做。
@@ -437,13 +443,84 @@ class GitHubClient(private val token: String) {
         return bytes to FileMeta(sha, size)
     }
 
-    /** 通过 Git Blob API 读取内容（base64，支持到 100MB） */
+    /**
+     * 打开 Git Blob 的原始字节流（Accept: application/vnd.github.raw）。
+     *
+     * 与 base64 JSON 形式相比：响应体直接是文件字节（17MB 文件就是 17MB，而不是 23MB base64 文本），
+     * 不需要拼出巨大的 JSON String、也不做 base64 解码，内存占用恒定；
+     * 调用方关闭该流时会同时关闭底层响应、归还连接。
+     *
+     * 失败语义：HTTP 非 2xx 抛 GitHubApiException（404/401 等业务错误不重试）；
+     * 建立连接阶段的网络异常 / 5xx 按普通请求重试。**流建立之后**中途断开会抛 IOException，
+     * 由调用方（GitRepository.copyTo）重新取流并从已传输偏移继续。
+     */
+    fun openBlobStream(owner: String, repo: String, sha: String): InputStream {
+        val request = authRequest(url("/repos/$owner/$repo/git/blobs/$sha"))
+            .header("Accept", "application/vnd.github.raw")
+            .get()
+            .build()
+        var attempt = 1
+        while (true) {
+            try {
+                val resp = client.newCall(request).execute()
+                if (!resp.isSuccessful) {
+                    val code = resp.code
+                    var errBody = ""
+                    try {
+                        errBody = resp.body?.string().orEmpty()
+                    } catch (_: IOException) {
+                    }
+                    resp.close()
+                    val msg = extractErrorMessage(errBody)
+                    val rateLimited = code == 403 && (msg.contains("rate limit", ignoreCase = true) ||
+                        msg.contains("secondary", ignoreCase = true))
+                    val retryable = code >= 500 || code == 429 || rateLimited
+                    if (retryable && attempt < 3) {
+                        val waitMs = retryDelayMs(attempt, null)
+                        LogBus.warn("GitHub API 返回 $code（$msg），${waitMs}ms 后重试（第 $attempt 次）")
+                        sleepQuietly(waitMs)
+                        attempt++
+                        continue
+                    }
+                    throw GitHubApiException(code, msg)
+                }
+                val body = resp.body
+                if (body == null) {
+                    resp.close()
+                    return ByteArrayInputStream(ByteArray(0))
+                }
+                return ResponseInputStream(resp, body.byteStream())
+            } catch (e: IOException) {
+                if (e is GitHubApiException) throw e
+                if (attempt < 3) {
+                    val waitMs = retryDelayMs(attempt, null)
+                    LogBus.warn("GitHub 网络异常（${e.message}），${waitMs}ms 后重试（第 $attempt 次）")
+                    sleepQuietly(waitMs)
+                    attempt++
+                    continue
+                }
+                throw e
+            }
+        }
+    }
+
+    /** 读取整个 blob 到内存（≤100MB）。小文件用于缓存/整读；大文件下载请走 openBlobStream 流式读取 */
     fun getBlobBytes(owner: String, repo: String, sha: String): ByteArray {
-        val body = execute(authRequest(url("/repos/$owner/$repo/git/blobs/$sha")).get())
-        val o = JSONObject(body)
-        val encoding = o.optString("encoding", "base64")
-        val b64 = o.optString("content").replace("\n", "")
-        return if (encoding == "base64") Base64.decode(b64, Base64.DEFAULT) else b64.toByteArray()
+        openBlobStream(owner, repo, sha).use { input ->
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(64 * 1024)
+            var total = 0L
+            while (true) {
+                val n = input.read(buf)
+                if (n < 0) break
+                total += n
+                if (total > MAX_BLOB_BYTES) {
+                    throw IOException("GitHub blob 超过 ${MAX_BLOB_BYTES / 1000 / 1000}MB 上限")
+                }
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
+        }
     }
 
     /** 查询单文件元信息（不存在或目标是目录时返回 null） */
@@ -557,6 +634,24 @@ class GitHubClient(private val token: String) {
 
     private fun encodePath(path: String): String =
         path.split("/").joinToString("/") { java.net.URLEncoder.encode(it, "UTF-8").replace("+", "%20") }
+}
+
+/**
+ * 包裹 OkHttp 原始响应流：正常读取，close() 时连同响应一起关闭以释放连接。
+ */
+private class ResponseInputStream(
+    private val resp: Response,
+    private val inner: InputStream,
+) : InputStream() {
+    override fun read(): Int = inner.read()
+    override fun read(b: ByteArray, off: Int, len: Int): Int = inner.read(b, off, len)
+    override fun close() {
+        try {
+            inner.close()
+        } finally {
+            resp.close()
+        }
+    }
 }
 
 /**
