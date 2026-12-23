@@ -2,6 +2,7 @@ package com.kleinops.gitmount.service
 
 import android.content.Context
 import com.kleinops.gitmount.data.SettingsRepository
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -46,7 +47,12 @@ object ServiceSelfHeal {
     /** 触发自检（Application.onCreate 调用；进程重建后内存状态全新，天然只执行一次） */
     fun schedule(context: Context) {
         val app = context.applicationContext
-        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+        CoroutineScope(
+            SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+                // 自愈任务异常不能杀进程，收敛成日志
+                LogBus.error("自检恢复任务异常：${e.javaClass.simpleName}: ${e.message}")
+            }
+        ).launch {
             delay(FIRST_DELAY_MS)
             repeat(MAX_ATTEMPTS) { attempt ->
                 val st = ServerController.state.value

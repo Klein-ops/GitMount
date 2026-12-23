@@ -22,6 +22,7 @@ import com.kleinops.gitmount.data.SettingsRepository
 import com.kleinops.gitmount.service.http.HttpServer
 import java.io.IOException
 import java.net.BindException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -160,7 +161,12 @@ class MountService : Service() {
         }
     }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, e ->
+            // 协程里的未捕获异常不能杀进程（Android 上未捕获异常会终止整个应用），收敛成日志
+            LogBus.error("后台任务异常（已隔离）：${e.javaClass.simpleName}: ${e.message}")
+        }
+    )
     /** 每个挂载点一个服务器实例：mountPointId -> HttpServer / FtpServer（空壳监听，认证后才激活仓库）。
      *  用 ConcurrentHashMap：增量同步（IO 线程）与全量启停（主线程 / IO 线程）可能并发访问，
      *  普通 HashMap 的 put/remove 在并发下会破坏结构抛 ConcurrentModificationException。 */
@@ -196,6 +202,16 @@ class MountService : Service() {
         shutdownServers()
         scope.cancel()
         super.onDestroy()
+    }
+
+    /**
+     * 用户从最近任务划掉应用（或系统清理任务）时回调。
+     * 前台服务本身不随任务消失，但部分 ROM 会在此刻顺带杀进程。
+     * 这里只记录一条日志（便于排查"划掉后服务消失"），服务本身继续运行不主动退出。
+     */
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        super.onTaskRemoved(rootIntent)
+        LogBus.info("最近任务被移除，前台服务继续保持运行")
     }
 
     /** 注册网络监听：仅关心「当前是否有可用网络」与 IP 变化（用于刷新通知端点） */
@@ -646,7 +662,7 @@ class MountService : Service() {
                 if (completed == null) {
                     throw IllegalStateException("启动超时（${START_TIMEOUT_MS / 1000} 秒），请检查网络后重试")
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 val reason = startFailureReason(e)
                 LogBus.error("启动失败：$reason")
                 updateNotification(getString(R.string.notif_stopped), reason)
@@ -667,7 +683,7 @@ class MountService : Service() {
      * 把启动失败按原因分类翻译成用户能看懂的话，不再让 BindException /
      * ConnectException 等底层异常原文直接冒到通知/主界面。
      */
-    private fun startFailureReason(e: Exception): String = when (e) {
+    private fun startFailureReason(e: Throwable): String = when (e) {
         is BindException -> e.message ?: "端口被占用，请换一个端口"
         is GitHubApiException -> when (e.code) {
             401 -> "GitHub 令牌无效或已过期（401），请到仓库设置重新填写"

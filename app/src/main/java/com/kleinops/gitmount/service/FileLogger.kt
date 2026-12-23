@@ -56,18 +56,35 @@ object FileLogger {
         executor.execute {
             try {
                 // 时间格式化与写盘都在单线程执行器内完成，避免多线程共享 SimpleDateFormat
-                val now = Date()
-                val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(now)} [$level] $message"
-                val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
-                val file = File(dir, "$FILE_PREFIX$today.log")
-                if (file.length() > MAX_FILE_BYTES) {
-                    rotate(file, today)
-                }
-                FileWriter(file, true).use { it.write(line + "\n") }
+                writeLine(dir, level, message)
             } catch (_: Exception) {
                 // 日志写盘失败不影响业务，静默忽略
             }
         }
+    }
+
+    /**
+     * 同步追加一行日志：用于进程即将崩溃/退出等紧急路径（异步队列可能来不及写盘）。
+     * 正常日志一律走 append 异步写；这里只在崩溃处理器中调用。
+     */
+    fun appendSync(level: String, message: String) {
+        val dir = logDir ?: return
+        try {
+            writeLine(dir, level, message)
+        } catch (_: Throwable) {
+        }
+    }
+
+    /** 真正写盘：时间格式化与写文件在调用线程内完成（单线程执行器 / 崩溃路径） */
+    private fun writeLine(dir: File, level: String, message: String) {
+        val now = Date()
+        val line = "${SimpleDateFormat("HH:mm:ss.SSS", Locale.US).format(now)} [$level] $message"
+        val today = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(now)
+        val file = File(dir, "$FILE_PREFIX$today.log")
+        if (file.length() > MAX_FILE_BYTES) {
+            rotate(file, today)
+        }
+        FileWriter(file, true).use { it.write(line + "\n") }
     }
 
     /** 当日文件超长时改名归档，新日志从新文件开始 */
